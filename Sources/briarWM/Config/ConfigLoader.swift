@@ -55,6 +55,7 @@ enum ConfigLoader {
         out += unknown(root["gaps"], known: names(Gaps.CodingKeys.self), path: "gaps.")
         out += unknown(root["layout"], known: names(LayoutOptions.CodingKeys.self), path: "layout.")
         out += unknown(root["focus_indicator"], known: names(FocusIndicator.CodingKeys.self), path: "focus_indicator.")
+        out += unknown(root["hud"], known: names(Hud.CodingKeys.self), path: "hud.")
         out += unknown(root["floating"], known: names(FloatingRules.CodingKeys.self), path: "floating.")
         // A typo inside `match` widens the rule: `title_regx` leaves only the bundle id, so the
         // whole app floats.

@@ -72,11 +72,12 @@ extension WindowManager {
     func preselect(_ orientation: Orientation) {
         guard let (_, tree) = activeTarget() else { return }
         tree.preselect = orientation
+        emitHud(.preselect(orientation))
     }
 
     func toggleSplit() {
         guard let (fid, tree) = activeTarget() else { return }
-        tree.toggleSplitOrientation(of: fid)
+        if let o = tree.toggleSplitOrientation(of: fid) { emitHud(.splitToggled(o)) }
         retile(tree)
     }
 
@@ -116,6 +117,7 @@ extension WindowManager {
         // Retile that one too or it stays full-size.
         let previous = zoomedID.flatMap { treeContaining($0) }
         zoomedID = (zoomedID == fid) ? nil : fid
+        emitHud(.zoom(on: zoomedID == fid))
         if let previous, previous !== tree { retile(previous) }
         retile(tree)
     }
@@ -123,6 +125,7 @@ extension WindowManager {
     func toggleFloatFocused() {
         refreshActiveSpaces()
         guard let fid = focusedID else { return }
+        let wasFloating = registry.isFloating(fid)
         if registry.isFloating(fid) {
             registry.setFloating(fid, false)
             let display = displayForID(fid) ?? screens.displayIDs.first ?? 0
@@ -148,6 +151,7 @@ extension WindowManager {
         // The focused window is now a float (or newly tiled) — retile's internal notify only
         // fires for windows in the retiled tree, so push the overlay update explicitly here.
         notifyFocusOverlay(pulse: false)
+        if registry.isFloating(fid) != wasFloating { emitHud(.float(on: !wasFloating)) }
     }
 
     /// Float the whole current desktop so windows drag freely; press again to snap every
@@ -196,6 +200,7 @@ extension WindowManager {
         }
         retile(tree)
         notifyFocusOverlay(pulse: false)
+        emitHud(.workspaceFloat(on: tree.workspaceFloat != nil))
     }
 
     func focusModeToggle() {
@@ -203,10 +208,11 @@ extension WindowManager {
         // window if a tiled one is focused, else focus the focused tree's window.
         guard let fid = focusedID else { return }
         if registry.isFloating(fid) {
-            if let (tiled, _) = preferredActiveFocus() { focus(windowID: tiled) }
+            if let (tiled, _) = preferredActiveFocus() { focus(windowID: tiled); emitHud(.focusMode(floating: false)) }
         } else if let float = registry.floating.filter(isVisibleFloat).min(by: { $0.rawValue < $1.rawValue }) {
             // Visible ones only: focusing a float on another desktop would switch to it.
             focus(windowID: float)
+            emitHud(.focusMode(floating: true))
         }
     }
 
@@ -342,12 +348,14 @@ extension WindowManager {
         currentMode = name
         applyKeymap()
         onModeChanged?(name)
+        emitHud(.bindingMode(name))
     }
 
     func exitMode() {
         currentMode = Keymap.defaultMode
         applyKeymap()
         onModeChanged?(nil)
+        onHudDismiss?()                    // don't leave "Resize mode" up after leaving it
     }
 
     func dumpTree() {

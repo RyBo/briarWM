@@ -57,6 +57,19 @@ import Testing
         #expect(wm.zoomedID == nil)
     }
 
+    /// The menu-bar glyphs describe what's on screen, not a window left on another desktop.
+    @Test func stickyStateFollowsTheVisibleDesktop() {
+        let (wm, _, tiled, float) = makeManager()
+        wm.setFocused(tiled[0])
+        wm.zoomedID = tiled[0]
+        #expect(wm.currentStickyState().zoomed)
+        wm.activeSpace[Self.display] = Self.space + 1
+        #expect(!wm.currentStickyState().zoomed)
+        #expect(!wm.currentStickyState().focusedFloating)
+        wm.setFocused(float)
+        #expect(wm.currentStickyState().focusedFloating)
+    }
+
     /// Two monitors: nothing on the second may send commands or focus to the first.
     private func makeTwoMonitors() -> (wm: WindowManager, left: [WinID], right: [WinID], rightTree: BSPTree) {
         let (wm, _, left, _) = makeManager()
