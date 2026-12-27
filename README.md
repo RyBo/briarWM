@@ -112,7 +112,7 @@ parse, `mode` actions that reference undefined modes, and regexes that don't com
 | cycle preset layouts | `mod+t` (order set by `layout.preset_cycle`) |
 | resize (direct) | `mod+ctrl+arrows` (expand toward the arrow, shrink if flush to that edge) |
 | resize mode (modal) | `mod+r`, then `h/j/k/l`, `escape` to exit |
-| balance ratios | `mod+shift+e` |
+| give every window the same area | `mod+shift+e` |
 | fullscreen (zoom) | `mod+f` |
 | toggle floating | `mod+shift+space` |
 | float whole desktop (again snaps back) | `mod+ctrl+space` |
