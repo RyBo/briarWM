@@ -11,6 +11,8 @@ struct LayoutSnapshot: Codable {
     var savedAt: Date
     var bootTime: Date              // kern.boottime at save; mismatch on load ⇒ stale
     var trees: [TreeSnapshot]
+    /// Windows that were floating. Optional so files from before this field still load.
+    var floating: [WindowServerID]?
 }
 
 struct TreeSnapshot: Codable {

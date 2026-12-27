@@ -8,10 +8,8 @@ import Foundation
 /// throw — persistence is a convenience, not a correctness requirement.
 enum LayoutStore {
     /// The state directory the snapshot lives in. Mirrors `Log.logFileURL`'s convention.
-    /// `var` (with a test seam in mind) so unit tests can redirect it to a temp dir; the
-    /// `nonisolated(unsafe)` opt-out matches `Log.logger` — single-threaded on the main run
-    /// loop, so no real races.
-    nonisolated(unsafe) static var baseDirectory: URL = FileManager.default
+    /// Task-local so tests can redirect it to a temp dir without affecting each other.
+    @TaskLocal static var baseDirectory: URL = FileManager.default
         .homeDirectoryForCurrentUser
         .appendingPathComponent(".local/state/briarWM", isDirectory: true)
 

@@ -50,8 +50,8 @@ layout:
                               # (takes effect on restart, not hot reload)
   manage_tabbed_windows: true # treat native macOS tabs (e.g. Ghostty) as one tile that
                               # follows the visible tab; false = one tile per tab window
-  reflow_on_minimize: true    # minimizing a window reflows the rest to fill the space
-                              # (restored on un-minimize); false leaves its slot empty
+  reflow_on_minimize: true    # minimizing a window or hiding its app lets the rest fill the
+                              # space (it gets its place back); false leaves its slot empty
   # `cycle layout` steps through these presets, in order, wrapping around.
   # Presets: even-horizontal | even-vertical | main-vertical | main-horizontal | tiled
   preset_cycle: [even-horizontal, even-vertical, main-vertical, main-horizontal, tiled]

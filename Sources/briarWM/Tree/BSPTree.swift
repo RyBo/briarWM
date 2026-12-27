@@ -34,6 +34,7 @@ struct WorkspaceFloatState {
     var savedRoot: BSPNode?
     var savedFocused: WinID?
     var savedPreset: LayoutPreset?
+    var savedAway: Set<WinID> = []
     /// Windows this mode floated, plus any adopted while it was on. Toggle-off tiles the
     /// survivors of this set back into `savedRoot`.
     var floated: Set<WinID>
@@ -63,15 +64,78 @@ final class BSPTree {
     /// Non-nil while this desktop is in workspace-float mode: the tree is emptied (so every
     /// hot path treats it as inert) and this holds the shape to snap back to on toggle-off.
     var workspaceFloat: WorkspaceFloatState?
+    /// Windows that keep their leaf but take up no room: minimized, hidden with their app, or
+    /// in native fullscreen. The layout closes over them, and they come back to the same place
+    /// at the same size however much else has left or returned meanwhile.
+    private(set) var away: Set<WinID> = []
+    /// The window filling the tiling area (`fullscreen`), if any. Always a present leaf.
+    var zoomed: WinID?
 
     init(display: DisplayID, space: SpaceID = 0) {
         self.display = display
         self.space = space
     }
 
+    /// True when no leaf is left at all. A tree whose windows are all away is not empty.
     var isEmpty: Bool { root == nil }
-    var windowIDs: [WinID] { root?.leafWindowIDs() ?? [] }
-    func contains(_ id: WinID) -> Bool { root?.findLeaf(id) != nil }
+    /// The windows taking part in the layout, in order.
+    var windowIDs: [WinID] { allWindowIDs.filter { !away.contains($0) } }
+    /// Every leaf, away windows included.
+    var allWindowIDs: [WinID] { root?.leafWindowIDs() ?? [] }
+    func contains(_ id: WinID) -> Bool { !away.contains(id) && holds(id) }
+    /// Whether `id` has a leaf here, even if it is away.
+    func holds(_ id: WinID) -> Bool { root?.findLeaf(id) != nil }
+    /// The shape to lay out: `root` closed over the away windows.
+    var visibleRoot: BSPNode? { away.isEmpty ? root : root?.pruned(keeping: { !away.contains($0) }) }
+
+    // MARK: - Away
+
+    /// `id` leaves the layout but keeps its leaf.
+    func sendAway(_ id: WinID) {
+        guard contains(id), let leaf = root?.findLeaf(id) else { return }
+        away.insert(id)
+        if zoomed == id { zoomed = nil }
+        if focused == id { focused = nearestWindow(to: leaf) }
+    }
+
+    /// Put an away window back where it was. False when it has no leaf here.
+    @discardableResult
+    func bringBack(_ id: WinID) -> Bool {
+        guard holds(id) else { return false }
+        away.remove(id)
+        if focused == nil { focused = id }
+        return true
+    }
+
+    /// Swap in a rebuilt shape. Bookkeeping for windows it left out goes with them.
+    func replaceRoot(_ newRoot: BSPNode?) {
+        root = newRoot
+        newRoot?.parent = nil
+        forgetMissing()
+    }
+
+    /// Repair everything that names a window after leaves were removed.
+    private func forgetMissing() {
+        let present = Set(allWindowIDs)
+        away.formIntersection(present)
+        if let z = zoomed, !contains(z) { zoomed = nil }
+        if focused.map({ !contains($0) }) ?? true { focused = windowIDs.first }
+    }
+
+    private func firstWindow(under node: BSPNode) -> WinID? {
+        node.leafWindowIDs().first { !away.contains($0) }
+    }
+
+    /// The window that should take over from `leaf`: one from its sibling, else from the next
+    /// split up, so focus stays as close as possible.
+    private func nearestWindow(to leaf: BSPNode) -> WinID? {
+        var child = leaf
+        while let parent = child.parent, case .split(_, _, let a, let b) = parent.kind {
+            if let id = firstWindow(under: a === child ? b : a) { return id }
+            child = parent
+        }
+        return nil
+    }
 
     // MARK: - Insert
 
@@ -84,6 +148,10 @@ final class BSPTree {
                 insertAt: InsertAt = .after,
                 autoSplit: AutoSplit = .longerEdge,
                 ratio: Double = 0.5) {
+        if bringBack(win) {          // it kept its place while it was away
+            focused = win
+            return
+        }
         // A single leaf is just the degenerate subtree; `insertSubtree` sets `focused`
         // to the subtree's leftmost leaf, which for one leaf is `win` — same as before.
         insertSubtree(BSPNode(leaf: win), focusedFrame: focusedFrame,
@@ -105,19 +173,19 @@ final class BSPTree {
             return
         }
 
-        // `findLeaf`/`rightmostLeaf` return leaves, so `windowID` below is always non-nil.
-        let target = focused.flatMap { root.findLeaf($0) } ?? root.rightmostLeaf()
-        guard let oldWin = target.windowID else { return }
+        // Beside the focused window, else the last one, else (everything is away) beside it all.
+        let target = (focused.flatMap { contains($0) ? $0 : nil } ?? windowIDs.last)
+            .flatMap { root.findLeaf($0) } ?? root
 
         let orientation = preselect ?? autoOrientation(focusedFrame, autoSplit: autoSplit)
         preselect = nil
 
-        let oldLeaf = BSPNode(leaf: oldWin)
-        let (first, second) = (insertAt == .after) ? (oldLeaf, node) : (node, oldLeaf)
+        let parent = target.parent                      // `BSPNode(split:)` re-parents `target`
+        let (first, second) = (insertAt == .after) ? (target, node) : (node, target)
         // Same limits as `resize`: a config typo like `default_ratio: 5` must not make a window
         // wider than the screen or zero points wide.
         let split = BSPNode(split: orientation, ratio: Self.clampRatio(ratio), first: first, second: second)
-        replace(target, with: split)
+        put(split, inPlaceOf: target, under: parent)
         focused = node.leftmostLeaf().windowID
     }
 
@@ -139,46 +207,32 @@ final class BSPTree {
     /// Remove `win`, collapsing its parent split and promoting the sibling.
     func remove(_ win: WinID) {
         guard let node = root?.findLeaf(win) else { return }
-        guard let parent = node.parent else {
-            // `node` is the root.
+        let heir = nearestWindow(to: node)
+        if let parent = node.parent {
+            guard case .split(_, _, let a, let b) = parent.kind else { return }
+            put((a === node) ? b : a, inPlaceOf: parent, under: parent.parent)
+        } else {
             root = nil
-            focused = nil
-            return
         }
-        guard case .split(_, _, let a, let b) = parent.kind else { return }
-        let sibling = (a === node) ? b : a
-        replace(parent, with: sibling)
-
-        // Refocus if the focused window is no longer present.
-        if focused == nil || root?.findLeaf(focused!) == nil {
-            focused = sibling.leftmostLeaf().windowID
-        }
+        away.remove(win)
+        if zoomed == win { zoomed = nil }
+        if focused.map({ $0 == win || !contains($0) }) ?? true { focused = heir }
     }
 
     /// Remove all of `ids` in one pass, preserving the survivors' relative structure.
     /// Repairs `focused` if it was removed.
     func removeAll(_ ids: Set<WinID>) {
         guard !ids.isEmpty else { return }
-        root = root?.pruned(keeping: { !ids.contains($0) })
-        if focused == nil || root?.findLeaf(focused!) == nil {
-            focused = root?.leftmostLeaf().windowID   // nil when the tree is now empty
-        }
+        replaceRoot(root?.pruned(keeping: { !ids.contains($0) }))
     }
 
-    /// Swap `replace`d node into the slot held by `node` in its parent (or root).
-    private func replace(_ node: BSPNode, with newNode: BSPNode) {
-        guard let p = node.parent else {
-            root = newNode
-            newNode.parent = nil
-            return
-        }
-        guard case .split(let o, let r, let a, let b) = p.kind else { return }
-        if a === node {
-            p.kind = .split(orientation: o, ratio: r, first: newNode, second: b)
-        } else {
-            p.kind = .split(orientation: o, ratio: r, first: a, second: newNode)
-        }
-        newNode.parent = p
+    /// Put `newNode` in the slot `node` holds under `parent` (nil = `node` is the root).
+    private func put(_ newNode: BSPNode, inPlaceOf node: BSPNode, under parent: BSPNode?) {
+        newNode.parent = parent
+        guard let parent else { root = newNode; return }
+        guard case .split(let o, let r, let a, let b) = parent.kind else { return }
+        parent.kind = (a === node) ? .split(orientation: o, ratio: r, first: newNode, second: b)
+                                   : .split(orientation: o, ratio: r, first: a, second: newNode)
     }
 
     // MARK: - Focus (geometry-based)
@@ -258,7 +312,9 @@ final class BSPTree {
         var child: BSPNode = leaf
         var cursor = leaf.parent
         while let n = cursor {
-            if case .split(let o, _, let a, _) = n.kind, o == wantOrientation {
+            // A split whose other side is away draws no divider, so there is nothing to slide.
+            if case .split(let o, _, let a, let b) = n.kind, o == wantOrientation,
+               firstWindow(under: a === child ? b : a) != nil {
                 let isFirst = (a === child)
                 // Sliding the divider toward `direction` grows the first child iff `forward`.
                 if isFirst == forward { if expand == nil { expand = n } }
@@ -295,11 +351,12 @@ final class BSPTree {
         if let r = root { balanceNode(r) }
     }
 
-    /// Returns the number of windows under `n`.
+    /// Returns the number of windows under `n`, not counting away ones.
     @discardableResult
     private func balanceNode(_ n: BSPNode) -> Int {
-        guard case .split(let o, _, let a, let b) = n.kind else { return 1 }
+        guard case .split(let o, _, let a, let b) = n.kind else { return firstWindow(under: n) == nil ? 0 : 1 }
         let left = balanceNode(a), right = balanceNode(b)
+        guard left > 0, right > 0 else { return left + right }     // one side is away: keep its share
         n.kind = .split(orientation: o, ratio: Double(left) / Double(left + right), first: a, second: b)
         return left + right
     }
@@ -309,27 +366,28 @@ final class BSPTree {
     /// stay silent for a no-op.
     @discardableResult
     func toggleSplitOrientation(of win: WinID) -> Orientation? {
-        guard let leaf = root?.findLeaf(win),
-              let p = leaf.parent,
-              case .split(let o, let r, let a, let b) = p.kind else { return nil }
-        let flipped = o.flipped
-        p.kind = .split(orientation: flipped, ratio: r, first: a, second: b)
-        return flipped
+        guard contains(win), var child = root?.findLeaf(win) else { return nil }
+        // The split you see around the window: skip any whose other side is away.
+        while let p = child.parent, case .split(let o, let r, let a, let b) = p.kind {
+            if firstWindow(under: a === child ? b : a) != nil {
+                p.kind = .split(orientation: o.flipped, ratio: r, first: a, second: b)
+                return o.flipped
+            }
+            child = p
+        }
+        return nil
     }
 
     // MARK: - Presets
 
     /// Rebuild the whole tree into `preset`, keeping the same window set and order.
-    /// Manual ratios/split toggles are discarded by design (a preset is canonical).
+    /// Manual ratios/split toggles are discarded by design (a preset is canonical), and with
+    /// them the places kept for away windows, which are inserted afresh when they return.
     func applyPreset(_ preset: LayoutPreset, mainRatio: Double = 0.6) {
-        let ids = root?.leafWindowIDs() ?? []
+        let ids = windowIDs
         guard !ids.isEmpty else { return }
-        root = preset.build(ids, mainRatio: Self.clampRatio(mainRatio))
+        replaceRoot(preset.build(ids, mainRatio: Self.clampRatio(mainRatio)))
         layoutPreset = preset
-        // The window set is unchanged, so `focused` stays valid; re-point defensively.
-        if let f = focused, root?.findLeaf(f) == nil {
-            focused = root?.leftmostLeaf().windowID
-        }
     }
 
     // MARK: - Workspace float
@@ -341,39 +399,38 @@ final class BSPTree {
         guard workspaceFloat == nil else { return [] }
         let ids = windowIDs
         workspaceFloat = WorkspaceFloatState(savedRoot: root, savedFocused: focused,
-                                             savedPreset: layoutPreset, floated: Set(ids))
-        root = nil
-        focused = nil
+                                             savedPreset: layoutPreset, savedAway: away, floated: Set(ids))
+        replaceRoot(nil)
         layoutPreset = nil
         return ids
     }
 
     /// Exit workspace-float mode: rebuild the saved shape over the windows in `returning`
     /// (the survivors — ids closed or dragged away are dropped) and re-insert any newcomers.
-    /// No-op if not in the mode.
+    /// `away` are survivors that are minimized or hidden right now (check `savedAway` too):
+    /// they get their place back but no room. No-op if not in the mode.
     func exitWorkspaceFloat(returning: [WinID],
+                            away nowAway: Set<WinID> = [],
                             insertAt: InsertAt = .after,
                             autoSplit: AutoSplit = .longerEdge,
                             ratio: Double = 0.5) {
         guard let state = workspaceFloat else { return }
         workspaceFloat = nil
         // Windows manually unfloated during the mode already live in the tree; capture them
-        // before the root swap so it doesn't orphan them.
+        // before the root swap so it doesn't orphan them. They get their old place back too.
         let preexisting = windowIDs
-        let returningSet = Set(returning)
-        root = state.savedRoot?.pruned(keeping: { returningSet.contains($0) })
+        let absent = nowAway.union(away).subtracting(returning).subtracting(preexisting)
+        let keep = Set(returning).union(preexisting).union(absent)
+        root = state.savedRoot?.pruned(keeping: { keep.contains($0) })
+        away = absent
+        forgetMissing()
+        focused = nil                // newcomers go last, not beside whatever sorts first
         layoutPreset = state.savedPreset
-        // Insert anything the saved shape didn't place: manually-tiled leftovers plus any
-        // returning id adopted while floating (no slot in the old shape).
-        let placed = Set(root?.leafWindowIDs() ?? [])
-        for id in preexisting + returning.filter({ !placed.contains($0) }) where root?.findLeaf(id) == nil {
+        // Insert anything the saved shape didn't place: windows adopted while floating.
+        for id in preexisting + returning where !holds(id) {
             insert(id, insertAt: insertAt, autoSplit: autoSplit, ratio: ratio)
         }
         // Restore focus last — each `insert` above moves `focused` onto the inserted leaf.
-        if let saved = state.savedFocused, root?.findLeaf(saved) != nil {
-            focused = saved
-        } else {
-            focused = root?.leftmostLeaf().windowID
-        }
+        focused = state.savedFocused.flatMap { contains($0) ? $0 : nil } ?? windowIDs.first
     }
 }

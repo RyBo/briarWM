@@ -1,0 +1,402 @@
+import ApplicationServices
+import Foundation
+import Testing
+@testable import briarWM
+
+/// A simulated Mac: monitors, macOS desktops, apps and windows that the real `WindowManager`
+/// drives through the same calls it makes on a live system. Nothing here touches the screen.
+///
+/// Like macOS, it reports window moves and focus changes back as notifications, but only when
+/// `pump()` runs, because the real ones arrive on a later turn of the run loop.
+final class FakeMac: @unchecked Sendable {
+
+    final class Window {
+        let element: AXUIElement
+        let id: CGWindowID
+        unowned let app: App
+        var frame: CGRect
+        var title = "window"
+        var subrole: String = kAXStandardWindowSubrole as String
+        var resizable = true
+        var minimized = false
+        var fullscreen = false
+        var minSize = CGSize(width: 1, height: 1)
+        /// 0 = on no desktop, like a tab behind the front one.
+        var space: SpaceID = 0
+        var closed = false
+        init(element: AXUIElement, id: CGWindowID, app: App, frame: CGRect) {
+            self.element = element; self.id = id; self.app = app; self.frame = frame
+        }
+    }
+
+    final class App {
+        let pid: pid_t
+        let element: AXUIElement
+        var windows: [Window] = []
+        weak var focused: Window?
+        var hidden = false
+        init(pid: pid_t) { self.pid = pid; element = AXUIElementCreateApplication(pid) }
+    }
+
+    struct Monitor {
+        let id: DisplayID
+        let uuid: String
+        /// Cocoa coordinates, like NSScreen.
+        var frame: CGRect
+        var spaces: [SpaceInfo]
+        var current: SpaceID
+    }
+
+    static let menuBar: CGFloat = 25
+
+    var monitors: [Monitor]
+    var apps: [App] = []
+    var frontmost: App?
+    var asleep = false
+    var mouse = CGPoint(x: -99_999, y: -99_999)
+    /// The desktop briarWM made active itself by taking the keyboard.
+    var nothingFocused = false
+    /// Calls the window manager made, for tests that care how much work it does.
+    var axReads = 0
+    var frameWrites = 0
+    private(set) var finder: App?
+    private var pending: [(WindowManager) -> Void] = []
+    private var nextPid: pid_t = 900_001
+    private var nextWindow: CGWindowID = 5_000_001
+    private var nextSpace: SpaceID = 70_000
+
+    init(monitors count: Int = 1) {
+        monitors = []
+        for i in 0..<count {
+            nextSpace += 2
+            let frame = CGRect(x: CGFloat(i) * 1600, y: 0, width: 1600, height: 1000)
+            monitors.append(Monitor(id: DisplayID(800_001 + i), uuid: "MONITOR-\(i)", frame: frame,
+                                    spaces: [SpaceInfo(id: nextSpace, type: 0), SpaceInfo(id: nextSpace + 1, type: 0)],
+                                    current: nextSpace))
+        }
+    }
+
+    // MARK: Building a manager
+
+    /// Run `body` with a manager that sees only this Mac.
+    static func run(monitors: Int = 1, config: Config = Config(),
+                    _ body: (FakeMac, WindowManager) throws -> Void) rethrows {
+        let mac = FakeMac(monitors: monitors)
+        // Saved layouts go to a scratch folder, never to the real one of whoever runs the tests.
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("briarWM-fake-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try LayoutStore.$baseDirectory.withValue(dir) {
+            try AXClient.$backend.withValue(mac) {
+                let wm = mac.makeManager(config)
+                defer { wm.layoutSaveTimer?.invalidate() }
+                try body(mac, wm)
+            }
+        }
+    }
+
+    /// Quit briarWM and start it again, as the `restart` command does.
+    func restart(_ wm: WindowManager) -> WindowManager {
+        wm.saveLayoutNow()
+        let next = makeManager(wm.config)
+        next.takeOver(apps: apps.map(\.pid))
+        next.layoutSaveTimer?.invalidate()
+        pump(next)
+        return next
+    }
+
+    func makeManager(_ config: Config = Config()) -> WindowManager {
+        let wm = WindowManager(config: config,
+                               screens: ScreenManager(read: { self.screens }, isAsleep: { _ in self.asleep }),
+                               spaces: FakeSpaces(self))
+        wm.frontmostPID = { self.nothingFocused ? getpid() : self.frontmost?.pid }
+        wm.mouseLocation = { self.mouse }
+        wm.refreshActiveSpaces()
+        for d in wm.screens.displayIDs { wm.ensureTree(space: wm.activeSpace[d]!, display: d) }
+        return wm
+    }
+
+    var screens: [ScreenInfo] {
+        monitors.map { m in
+            var visible = m.frame
+            visible.size.height -= Self.menuBar
+            return ScreenInfo(displayID: m.id, frame: m.frame, visibleFrame: visible)
+        }
+    }
+
+    // MARK: Things a user or an app does
+
+    func launch(_ wm: WindowManager) -> App {
+        let app = App(pid: nextPid)
+        nextPid += 1
+        apps.append(app)
+        wm.addApp(pid: app.pid)
+        return app
+    }
+
+    /// Open a window and bring it to the front, unless it's opened in the background.
+    @discardableResult
+    func open(_ app: App, _ wm: WindowManager, on monitor: Int = 0, frame: CGRect? = nil,
+              front: Bool = true, setup: (Window) -> Void = { _ in }) -> Window {
+        let m = monitors[monitor]
+        let w = Window(element: AXUIElementCreateApplication(nextPid), id: nextWindow, app: app,
+                       frame: frame ?? CGRect(x: m.frame.minX + 200, y: 200, width: 600, height: 400))
+        nextPid += 1
+        nextWindow += 1
+        w.space = m.current
+        setup(w)
+        app.windows.append(w)
+        if front { bringToFront(w) }
+        wm.windowCreated(w.element, pid: app.pid)
+        if front { wm.appActivated(pid: app.pid) }
+        pump(wm)
+        return w
+    }
+
+    /// One app with one window: the usual case.
+    func openApp(_ wm: WindowManager, on monitor: Int = 0) -> Window { open(launch(wm), wm, on: monitor) }
+
+    func click(_ w: Window, _ wm: WindowManager) {
+        bringToFront(w)
+        wm.appActivated(pid: w.app.pid)
+        pump(wm)
+    }
+
+    /// Click the desktop picture: Finder comes to the front without a window.
+    func clickWallpaper(_ monitor: Int, _ wm: WindowManager) {
+        let finder = self.finder ?? launch(wm)
+        self.finder = finder
+        nothingFocused = false
+        frontmost = finder
+        mouse = CGPoint(x: monitors[monitor].frame.midX, y: monitors[monitor].frame.midY)
+        wm.appActivated(pid: finder.pid)
+        pump(wm)
+    }
+
+    /// Close a window. Like macOS, the app then focuses another window of its own, if any.
+    func close(_ w: Window, _ wm: WindowManager) {
+        w.closed = true
+        w.app.windows.removeAll { $0 === w }
+        if w.app.focused === w { w.app.focused = w.app.windows.last { !$0.minimized } }
+        wm.windowDestroyed(w.element, pid: w.app.pid)
+        pump(wm)
+    }
+
+    func minimize(_ w: Window, _ wm: WindowManager) {
+        w.minimized = true
+        if w.app.focused === w { w.app.focused = w.app.windows.last { !$0.minimized } }
+        wm.windowMinimized(w.element, pid: w.app.pid)
+        pump(wm)
+    }
+
+    func unminimize(_ w: Window, _ wm: WindowManager) {
+        w.minimized = false
+        w.space = monitors[monitorIndex(of: w)].current     // it opens on the desktop you're on
+        bringToFront(w)
+        wm.windowDeminimized(w.element, pid: w.app.pid)
+        pump(wm)
+    }
+
+    func quit(_ app: App, _ wm: WindowManager) {
+        app.windows.forEach { $0.closed = true }
+        app.windows = []
+        apps.removeAll { $0 === app }
+        if frontmost === app { frontmost = nil }
+        wm.removeApp(pid: app.pid)
+        pump(wm)
+    }
+
+    /// Green button: the window moves to a new desktop of its own and that desktop is shown.
+    func enterFullscreen(_ w: Window, _ wm: WindowManager) {
+        let i = monitorIndex(of: w)
+        nextSpace += 2
+        monitors[i].spaces.append(SpaceInfo(id: nextSpace, type: SpaceInfo.fullscreenType))
+        monitors[i].current = nextSpace
+        w.fullscreen = true
+        w.space = nextSpace
+        w.frame = cocoaToAX(monitors[i].frame)
+        wm.reconcileSpaces(moveFocus: true)
+        pump(wm)
+    }
+
+    func leaveFullscreen(_ w: Window, _ wm: WindowManager) {
+        let i = monitors.firstIndex { $0.spaces.contains { $0.id == w.space } }!
+        monitors[i].spaces.removeAll { $0.id == w.space }
+        monitors[i].current = monitors[i].spaces[0].id
+        let gone = w.space
+        for other in windows where other.space == gone { other.space = monitors[i].current }
+        w.fullscreen = false
+        bringToFront(w)
+        wm.reconcileSpaces(moveFocus: true)
+        pump(wm)
+    }
+
+    /// Ctrl+arrows: show another macOS desktop.
+    func switchDesktop(_ monitor: Int, to index: Int, _ wm: WindowManager) {
+        monitors[monitor].current = monitors[monitor].spaces[index].id
+        wm.reconcileSpaces(moveFocus: true)
+        pump(wm)
+    }
+
+    /// Unplug a monitor. macOS moves its windows onto the first one left.
+    func unplug(_ monitor: Int, _ wm: WindowManager) -> Monitor {
+        let gone = monitors.remove(at: monitor)
+        let lost = Set(gone.spaces.map(\.id))
+        for w in windows where lost.contains(w.space) {
+            w.space = monitors[0].current
+            w.frame.origin = CGPoint(x: monitors[0].frame.minX + 40, y: 60)
+        }
+        return gone
+    }
+
+    func plug(_ monitor: Monitor) { monitors.append(monitor) }
+
+    // MARK: Looking at the result
+
+    var windows: [Window] { apps.flatMap(\.windows) }
+
+    /// On screen, as macOS counts it: on a visible desktop, not minimized or hidden.
+    func isOnScreen(_ w: Window) -> Bool {
+        !w.closed && !w.minimized && !w.app.hidden && monitors.contains { $0.current == w.space }
+    }
+
+    func tilingArea(_ wm: WindowManager, _ monitor: Int = 0) -> CGRect {
+        wm.screens.tilingAreaAX(for: wm.screens.screen(for: monitors[monitor].id)!, outerGap: wm.config.gaps.outer)
+    }
+
+    // MARK: Plumbing
+
+    /// Deliver queued notifications, and the ones those cause, until everything is quiet.
+    func pump(_ wm: WindowManager) {
+        var rounds = 0
+        while !pending.isEmpty {
+            rounds += 1
+            if rounds > 50 {
+                Issue.record("notifications never settle: the manager keeps reacting to its own changes")
+                pending = []
+                return
+            }
+            let batch = pending
+            pending = []
+            batch.forEach { $0(wm) }
+        }
+    }
+
+    func bringToFront(_ w: Window) {
+        nothingFocused = false
+        frontmost = w.app
+        w.app.focused = w
+        w.app.hidden = false
+    }
+
+    private func cocoaToAX(_ r: CGRect) -> CGRect { Geometry.cocoaToAX(r, primaryHeight: monitors[0].frame.height) }
+
+    private func monitorIndex(of w: Window) -> Int {
+        monitors.firstIndex { m in m.spaces.contains { $0.id == w.space } } ?? 0
+    }
+
+    private func window(_ e: AXUIElement) -> Window? { windows.first { CFEqual($0.element, e) } }
+    private func app(_ e: AXUIElement) -> App? { apps.first { CFEqual($0.element, e) } }
+
+    /// A window dragged or placed over another monitor belongs to that monitor's desktop.
+    private func moved(_ w: Window) {
+        guard !w.fullscreen else { return }
+        let c = CGPoint(x: w.frame.midX, y: w.frame.midY)
+        if let m = monitors.first(where: { cocoaToAX($0.frame).contains(c) }), !m.spaces.contains(where: { $0.id == w.space }) {
+            w.space = m.current
+        }
+        pending.append { $0.windowMovedOrResized(w.element, pid: w.app.pid) }
+    }
+}
+
+extension FakeMac: AXBackend {
+    func copy(_ element: AXUIElement, _ attribute: String) -> (error: AXError, value: CFTypeRef?) {
+        axReads += 1
+        if let app = app(element) {
+            switch attribute {
+            case kAXWindowsAttribute:
+                // Apps list only the windows of the visible desktops.
+                return (.success, app.windows.filter { w in w.minimized || monitors.contains { $0.current == w.space } }
+                    .map(\.element) as CFArray)
+            case kAXFocusedWindowAttribute:
+                guard let w = app.focused, !w.closed else { return (.noValue, nil) }
+                return (.success, w.element)
+            case kAXHiddenAttribute: return (.success, app.hidden as CFBoolean)
+            default: return (.attributeUnsupported, nil)
+            }
+        }
+        guard let w = window(element) else { return (.invalidUIElement, nil) }
+        switch attribute {
+        case kAXPositionAttribute: var p = w.frame.origin; return (.success, AXValueCreate(.cgPoint, &p))
+        case kAXSizeAttribute:     var s = w.frame.size; return (.success, AXValueCreate(.cgSize, &s))
+        case kAXTitleAttribute:    return (.success, w.title as CFString)
+        case kAXRoleAttribute:     return (.success, kAXWindowRole as CFString)
+        case kAXSubroleAttribute:  return (.success, w.subrole as CFString)
+        case kAXMinimizedAttribute: return (.success, w.minimized as CFBoolean)
+        case "AXFullScreen":       return (.success, w.fullscreen as CFBoolean)
+        case kAXCloseButtonAttribute: return (.success, w.element)
+        default: return (.attributeUnsupported, nil)
+        }
+    }
+
+    func set(_ element: AXUIElement, _ attribute: String, _ value: CFTypeRef) -> AXError {
+        guard let w = window(element) else { return .invalidUIElement }
+        let before = w.frame
+        switch attribute {
+        case kAXPositionAttribute:
+            frameWrites += 1
+            AXValueGetValue(value as! AXValue, .cgPoint, &w.frame.origin)
+        case kAXSizeAttribute:
+            frameWrites += 1
+            var s = CGSize.zero
+            AXValueGetValue(value as! AXValue, .cgSize, &s)
+            w.frame.size = CGSize(width: max(s.width, w.minSize.width), height: max(s.height, w.minSize.height))
+        case kAXMainAttribute, kAXFocusedAttribute:
+            w.app.focused = w
+        default: return .attributeUnsupported
+        }
+        if w.frame != before { moved(w) }
+        return .success
+    }
+
+    func isSettable(_ element: AXUIElement, _ attribute: String) -> Bool { window(element)?.resizable ?? false }
+
+    func perform(_ element: AXUIElement, _ action: String) -> AXError {
+        guard let w = window(element) else { return .invalidUIElement }
+        if action == kAXPressAction as String { pending.append { self.close(w, $0) } }   // its close button
+        return .success
+    }
+}
+
+/// The window server side of `FakeMac`.
+final class FakeSpaces: SpacesManager {
+    private unowned let mac: FakeMac
+    init(_ mac: FakeMac) { self.mac = mac; super.init() }
+
+    override var isAvailable: Bool { true }
+    override var canIdentifyWindows: Bool { true }
+
+    override func cgWindowID(for element: AXUIElement) -> CGWindowID? {
+        mac.windows.first { CFEqual($0.element, element) }?.id
+    }
+    override func spaceIDs(for windowID: CGWindowID) -> [SpaceID] {
+        mac.windows.first { $0.id == windowID }.map { $0.space == 0 ? [] : [$0.space] } ?? []
+    }
+    override func displayLayout() -> [DisplaySpaces] {
+        mac.monitors.map { DisplaySpaces(displayUUID: $0.uuid, displayID: $0.id, currentSpace: $0.current, spaces: $0.spaces) }
+    }
+    override func onscreenWindows() -> WindowServerSnapshot? {
+        WindowServerSnapshot(windows: Dictionary(uniqueKeysWithValues: mac.windows.filter(mac.isOnScreen).map { ($0.id, $0.frame) }))
+    }
+    override func moveWindow(_ windowID: CGWindowID, toSpace space: SpaceID) {}     // macOS 14.5+ ignores it
+    override func setCurrentSpace(_ space: SpaceID, onDisplayUUID uuid: String) {
+        guard let i = mac.monitors.firstIndex(where: { $0.uuid == uuid }) else { return }
+        mac.monitors[i].current = space
+    }
+    override func raiseAndFocus(_ element: AXUIElement, pid: pid_t) -> Bool {
+        guard let w = mac.windows.first(where: { CFEqual($0.element, element) }) else { return false }
+        mac.bringToFront(w)
+        return true
+    }
+    override func focusSelf() { mac.nothingFocused = true }
+}

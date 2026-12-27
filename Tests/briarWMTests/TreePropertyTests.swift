@@ -9,8 +9,11 @@ import Testing
     private struct Machine {
         var rng: SeededRNG
         let tree = BSPTree(display: 1)
-        var order: [WinID] = []          // expected in-order leaves
-        var saved: [WinID]?              // expected order captured on entering workspace float
+        var all: [WinID] = []            // expected in-order leaves, away windows included
+        var gone: Set<WinID> = []        // the away ones
+        var order: [WinID] { all.filter { !gone.contains($0) } }
+        var saved: [WinID]?              // expected leaves captured on entering workspace float
+        var savedGone: Set<WinID> = []
         var savedFocus: WinID?
         var nextID: UInt = 1
         let area: CGRect
@@ -24,14 +27,14 @@ import Testing
             gap = [0, 5, 10, 20].randomElement(using: &rng)!
         }
 
-        var frames: [WinID: CGRect] { LayoutEngine.computeFrames(root: tree.root, area: area, innerGap: gap) }
+        var frames: [WinID: CGRect] { LayoutEngine.computeFrames(root: tree.visibleRoot, area: area, innerGap: gap) }
         mutating func fresh() -> WinID { defer { nextID += 1 }; return WinID(nextID) }
         mutating func subset(_ ids: [WinID], _ p: Double) -> [WinID] { ids.filter { _ in rng.chance(p) } }
 
         mutating func place(_ ids: [WinID], _ at: InsertAt) {
-            guard !order.isEmpty else { order = ids; return }
-            let target = tree.focused.flatMap { order.firstIndex(of: $0) } ?? order.count - 1
-            order.insert(contentsOf: ids, at: at == .after ? target + 1 : target)
+            // With every window away the new ones go beside all of them.
+            let i = tree.focused.flatMap { all.firstIndex(of: $0) }
+            all.insert(contentsOf: ids, at: at == .after ? i.map { $0 + 1 } ?? all.count : i ?? 0)
         }
 
         mutating func step() -> String? {
@@ -43,7 +46,7 @@ import Testing
             var expectedFocus = tree.focused
             var focusMayMove = false
 
-            switch Int.random(in: 0..<16, using: &rng) {
+            switch Int.random(in: 0..<19, using: &rng) {
             case 0...3 where order.count < 14:
                 let id = fresh()
                 log.append("insert \(id) \(at) \(split) \(ratio)")
@@ -63,19 +66,19 @@ import Testing
                 guard let id = any else { return nil }
                 log.append("remove \(id)")
                 focusMayMove = tree.focused == id
-                order.removeAll { $0 == id }
+                all.removeAll { $0 == id }
                 tree.remove(id)
             case 7:
-                let gone = Set(subset(order, 0.4))
-                log.append("removeAll \(gone)")
-                focusMayMove = tree.focused.map(gone.contains) ?? false
-                order.removeAll { gone.contains($0) }
-                tree.removeAll(gone)
+                let closed = Set(subset(all, 0.4))
+                log.append("removeAll \(closed)")
+                focusMayMove = tree.focused.map(closed.contains) ?? false
+                all.removeAll { closed.contains($0) }
+                gone.subtract(closed)
+                tree.removeAll(closed)
             case 8:
                 guard let a = any, let b = order.randomElement(using: &rng) else { return nil }
                 log.append("swap \(a) \(b)")
-                let i = order.firstIndex(of: a)!, j = order.firstIndex(of: b)!
-                order.swapAt(i, j)
+                all.swapAt(all.firstIndex(of: a)!, all.firstIndex(of: b)!)
                 tree.swap(a, b)
             case 9, 10:
                 guard let id = any else { return nil }
@@ -87,45 +90,65 @@ import Testing
                 guard let id = any else { return nil }
                 log.append("toggleSplit \(id)")
                 let before = orientations(tree.root)
-                let parent = tree.root?.findLeaf(id)?.parent
+                // The split seen around the window: the nearest with a window on both sides.
+                var parent = tree.root?.findLeaf(id)?.parent
+                while let p = parent, case .split(_, _, let a, let b) = p.kind,
+                      [a, b].contains(where: { gone.isSuperset(of: $0.leafWindowIDs()) }) { parent = p.parent }
                 let was = parent.flatMap { orientations($0).first }
                 tree.toggleSplitOrientation(of: id)
                 let flips = zip(before, orientations(tree.root)).filter { $0 != $1 }.count
                 if let parent, flips != 1 || orientations(parent).first == was {
-                    return "toggleSplit must flip the parent split and nothing else (\(flips) flipped)"
+                    return "toggleSplit must flip the visible parent split and nothing else (\(flips) flipped)"
                 }
+                if parent == nil, flips != 0 { return "toggleSplit flipped a split nobody can see" }
             case 12:
                 log.append("balance")
                 tree.balance()
-                if !sharedByWindowCount(tree.root) { return "balance left an uneven split" }
+                if !sharedByWindowCount(tree.visibleRoot) { return "balance left an uneven split" }
             case 13:
                 let preset = LayoutPreset.allCases.randomElement(using: &rng)!
                 log.append("applyPreset \(preset)")
+                if !order.isEmpty { all = order; gone = [] }     // a preset has no place for away windows
                 tree.applyPreset(preset, mainRatio: ratio)
             case 14:
                 if tree.workspaceFloat == nil {
                     log.append("enterWorkspaceFloat")
-                    saved = order; savedFocus = tree.focused
+                    saved = all; savedGone = gone; savedFocus = tree.focused
                     if tree.enterWorkspaceFloat() != order { return "enter returned the wrong windows" }
-                    order = []
+                    all = []; gone = []
                     expectedFocus = nil
                 } else {
-                    var returning = subset(saved!, 0.8)
+                    // Some close, some are minimized meanwhile, some minimized ones come back.
+                    let alive = subset(saved!, 0.8)
+                    let nowGone = Set(subset(alive, 0.2)).union(alive.filter { savedGone.contains($0) && rng.chance(0.5) })
+                    var returning = alive.filter { !nowGone.contains($0) }
                     for _ in 0..<Int.random(in: 0...2, using: &rng) { returning.append(fresh()) }
                     returning.shuffle(using: &rng)
-                    log.append("exitWorkspaceFloat \(returning) \(at)")
+                    log.append("exitWorkspaceFloat \(returning) away \(nowGone) \(at)")
                     let preexisting = order
-                    order = saved!.filter(returning.contains)
-                    var cursor = tree.focused
+                    all = alive; gone = nowGone
+                    var cursor = order.last      // the first newcomer goes beside the last window
                     for id in preexisting + returning.filter({ !saved!.contains($0) }) {
-                        let target = cursor.flatMap { order.firstIndex(of: $0) } ?? order.count - 1
-                        order.insert(id, at: order.isEmpty ? 0 : (at == .after ? target + 1 : target))
+                        let i = cursor.flatMap { all.firstIndex(of: $0) }
+                        all.insert(id, at: at == .after ? i.map { $0 + 1 } ?? all.count : i ?? 0)
                         cursor = id
                     }
-                    tree.exitWorkspaceFloat(returning: returning, insertAt: at, autoSplit: split, ratio: ratio)
+                    tree.exitWorkspaceFloat(returning: returning, away: nowGone, insertAt: at, autoSplit: split, ratio: ratio)
                     expectedFocus = savedFocus.flatMap { order.contains($0) ? $0 : nil } ?? order.first
                     saved = nil
                 }
+            case 15, 16:
+                guard let id = any else { return nil }
+                log.append("sendAway \(id)")
+                focusMayMove = tree.focused == id
+                gone.insert(id)
+                tree.sendAway(id)
+            case 17:
+                guard let id = gone.randomElement(using: &rng) else { return nil }
+                log.append("bringBack \(id)")
+                gone.remove(id)
+                expectedFocus = tree.focused ?? id
+                if Bool.random(using: &rng) { tree.insert(id); expectedFocus = id } else { tree.bringBack(id) }
             default:
                 tree.preselect = [nil, .horizontal, .vertical].randomElement(using: &rng)!
                 if let id = any { tree.focused = id; expectedFocus = id }
@@ -133,6 +156,7 @@ import Testing
             }
 
             if let p = structuralProblems(tree).first { return p }
+            if tree.allWindowIDs != all { return "all leaves \(tree.allWindowIDs), expected \(all)" }
             if tree.windowIDs != order { return "leaves \(tree.windowIDs), expected \(order)" }
             if !focusMayMove, tree.focused != expectedFocus {
                 return "focused \(String(describing: tree.focused)), expected \(String(describing: expectedFocus))"
@@ -144,7 +168,7 @@ import Testing
         /// `pruned` on the live tree exactly.
         mutating func checkSnapshot() -> String? {
             guard let root = tree.root else { return nil }
-            let lost = Set(subset(order, 0.2))
+            let lost = Set(subset(all, 0.2))
             let snap = TreeSnapshotCodec.encode(root) { lost.contains($0) ? nil : WindowServerID($0.rawValue) }
             let want = root.pruned { !lost.contains($0) }
             guard let snap else { return want == nil ? nil : "encode dropped the tree" }
@@ -159,7 +183,7 @@ import Testing
             let f = frames
             if Set(f.keys) != Set(order) { return "frames for \(f.keys), expected \(order)" }
             if f.values.contains(where: { $0.size.width < 0 || $0.size.height < 0 }) { return "negative size" }
-            guard tightestSplit(tree.root, area, gap) >= gap + 60 else { return nil }
+            guard tightestSplit(tree.visibleRoot, area, gap) >= gap + 60 else { return nil }
             layoutsChecked += 1
             return layoutProblems(f, area: area, gap: gap).first
         }
@@ -179,6 +203,24 @@ import Testing
             layoutsChecked += m.layoutsChecked
         }
         #expect(layoutsChecked > Fuzz.seedsPerShard * 20)   // guard against a vacuous pass
+    }
+
+    /// Minimizing, hiding and native fullscreen must not disturb the layout, whatever order the
+    /// windows go and return in.
+    @Test(arguments: Fuzz.shards)
+    func awayWindowsReturnToExactlyTheSameLayout(shard: Int) {
+        for seed in Fuzz.seeds(shard) {
+            var m = Machine(seed: seed)
+            for _ in 0..<20 where m.step() != nil { Issue.record("seed \(seed): setup failed"); return }
+            let t = m.tree
+            t.away.forEach { t.bringBack($0) }
+            let before = t.root?.pruned { _ in true }
+            let leaving = t.windowIDs.filter { _ in m.rng.chance(0.6) }.shuffled(using: &m.rng)
+            leaving.forEach { t.sendAway($0) }
+            #expect(Set(t.windowIDs).isDisjoint(with: leaving))
+            leaving.shuffled(using: &m.rng).forEach { t.insert($0) }
+            #expect(sameShape(t.root, before) && t.away.isEmpty, "seed \(seed)")
+        }
     }
 
     /// Windows opened one after another, as a user would: nothing may overlap, escape, or vanish.

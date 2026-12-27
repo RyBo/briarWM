@@ -11,6 +11,7 @@ import Testing
     /// One visible desktop holding two tiled windows, plus one visible floating window.
     private func makeManager() -> (wm: WindowManager, tree: BSPTree, tiled: [WinID], float: WinID) {
         let wm = WindowManager(config: Config())
+        wm.frontmostPID = { nil }
         wm.activeSpace[Self.display] = Self.space
         let tree = wm.ensureTree(space: Self.space, display: Self.display)
         func dummy(_ pid: pid_t) -> WinID {
@@ -48,20 +49,20 @@ import Testing
     }
 
     @Test func focusingAnotherTileEndsTheZoom() {
-        let (wm, _, tiled, float) = makeManager()
+        let (wm, tree, tiled, float) = makeManager()
         wm.setFocused(tiled[0])
-        wm.zoomedID = tiled[0]
+        tree.zoomed = tiled[0]
         wm.setFocused(float)                        // a float over a zoomed window is fine
-        #expect(wm.zoomedID == tiled[0])
+        #expect(tree.zoomed == tiled[0])
         wm.setFocused(tiled[1])
-        #expect(wm.zoomedID == nil)
+        #expect(tree.zoomed == nil)
     }
 
     /// The menu-bar glyphs describe what's on screen, not a window left on another desktop.
     @Test func stickyStateFollowsTheVisibleDesktop() {
-        let (wm, _, tiled, float) = makeManager()
+        let (wm, tree, tiled, float) = makeManager()
         wm.setFocused(tiled[0])
-        wm.zoomedID = tiled[0]
+        tree.zoomed = tiled[0]
         #expect(wm.currentStickyState().zoomed)
         wm.activeSpace[Self.display] = Self.space + 1
         #expect(!wm.currentStickyState().zoomed)
@@ -118,12 +119,14 @@ import Testing
 
     @Test func fallbackSpacesNeverMatchRealOnes() {
         let wm = WindowManager(config: Config())
+        wm.frontmostPID = { nil }
         #expect(wm.pseudoSpace(3) != 3)
         #expect(wm.pseudoSpace(3) != wm.pseudoSpace(4))
     }
 
     @Test func leavingAModeNotifiesTheMenuBar() {
         let wm = WindowManager(config: Config())
+        wm.frontmostPID = { nil }
         var shown: String? = "resize"
         wm.onModeChanged = { shown = $0 }
         wm.exitMode()

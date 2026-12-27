@@ -1,3 +1,4 @@
+import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
@@ -16,7 +17,8 @@ private struct CarbonPSN { var hi: UInt32 = 0; var lo: UInt32 = 0 }
 /// is resolved with `dlsym`, and `isAvailable` is false if any read-path symbol is
 /// missing. Callers must degrade gracefully (briarWM falls back to one tree per
 /// display, i.e. its pre-Spaces behavior) when `isAvailable == false`.
-final class SpacesManager {
+/// Not `final`: the tests replace it with a simulated window server.
+class SpacesManager {
 
     // MARK: - Private symbol signatures (reverse-engineered; stable for ~a decade)
 
@@ -136,6 +138,9 @@ final class SpacesManager {
         }
     }
 
+    /// The normal windows on screen right now, or nil when the list can't be read.
+    func onscreenWindows() -> WindowServerSnapshot? { .capture() }
+
     // MARK: - Writes (commands)
 
     /// Send a window to another Space at the window-server level (no AX frame change,
@@ -182,6 +187,18 @@ final class SpacesManager {
             _ = bytes.withUnsafeMutableBufferPointer { postEventRecord(raw, $0.baseAddress!) }
             return true
         }
+    }
+
+    /// Take the keyboard away from every other app by making briarWM, which has no windows, the
+    /// one in front.
+    func focusSelf() {
+        var psn = CarbonPSN()
+        let done = withUnsafeMutablePointer(to: &psn) { ptr -> Bool in
+            let raw = UnsafeMutableRawPointer(ptr)
+            guard let getProcessForPID, let setFrontProcess, getProcessForPID(getpid(), raw) == 0 else { return false }
+            return setFrontProcess(raw, 0, 0x200) == 0
+        }
+        if !done { NSRunningApplication.current.activate() }
     }
 
     /// Switch the given display to `space`. May not animate and can be glitchy on some

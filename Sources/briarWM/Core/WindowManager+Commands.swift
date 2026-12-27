@@ -22,43 +22,63 @@ extension WindowManager {
         // Moving focus is harmless, so unlike the tile commands it works from anywhere: a
         // tile's slot, or the frame of whatever has focus (a float, a dialog, a fullscreen
         // window), or the middle of an empty desktop.
-        let source: CGRect, display: DisplayID, from: WinID
-        if let (fid, tree) = activeTarget() {
-            guard let slot = visibleFrames(on: tree.display)[fid] else { return }
-            (source, display, from) = (slot, tree.display, fid)
-        } else if let frame = liveFocusedWindow()?.frame, let d = screens.displayForAXRect(frame) {
-            (source, display, from) = (frame, d, Self.untiledSource)
-        } else if let screen = screens.screen(for: focusedDisplay()) {
-            (source, display, from) = (screens.tilingAreaAX(for: screen, outerGap: 0), screen.displayID, Self.untiledSource)
-        } else { return }
-        var frames = visibleFrames(on: config.layout.focusWrapsMonitors ? nil : display)
-        frames[from] = source
-        if let target = BSPTree.adjacent(to: from, direction: dir, frames: frames) {
-            focus(windowID: target)
+        var from = Self.untiledSource
+        let source: CGRect?
+        switch currentFocus() {
+        case .tile(let id, let tree): (from, source) = (id, visibleFrames(on: tree.display)[id])
+        case .float(let id):          source = registry.window(for: id)?.frame
+        case .unmanaged(let window):  source = window.frame
+        case .nothing:
+            source = screens.screen(for: focusedDisplay()).map { screens.tilingAreaAX(for: $0, outerGap: 0) }
         }
+        guard let source, let display = screens.displayForAXRect(source) else { return }
+
+        let crossing = config.layout.focusWrapsMonitors
+        let empty = crossing ? emptyDesktops(besides: display) : [:]
+        var frames = visibleFrames(on: crossing ? nil : display).merging(empty.mapValues(\.frame)) { a, _ in a }
+        frames[from] = source
+        guard let next = BSPTree.adjacent(to: from, direction: dir, frames: frames) else { return }
+        if let desktop = empty[next] { focusNothing(on: desktop.display) } else { focus(windowID: next) }
     }
 
     /// Stands in for a window that has no tile when looking for a neighbour. Real ids start at 1.
     private static let untiledSource = WinID(0)
 
-    func moveDirection(_ dir: Direction) {
-        guard let (fid, tree) = activeTarget(),
-              let target = BSPTree.adjacent(to: fid, direction: dir, frames: visibleFrames()),
-              let targetTree = treeContaining(target) else { return }
-        if targetTree === tree {
-            tree.swap(fid, target)
-            retile(tree)
-        } else {
-            // detach (not raw remove) so a fullscreen window doesn't stay zoomed on the
-            // destination monitor; honor the configured auto_split on the cross-tree insert.
-            detach(fid, from: tree)
-            targetTree.focused = target        // land beside the neighbour, not the last-used window
-            insert(fid, into: targetTree)
-            focusedID = fid
-            lastFocusedDisplay = targetTree.display
-            retile(tree)
-            retile(targetTree)
+    /// Visible desktops with nothing on them, keyed by a stand-in id so they can compete with
+    /// windows for being the neighbour in some direction.
+    private func emptyDesktops(besides display: DisplayID) -> [WinID: (display: DisplayID, frame: CGRect)] {
+        var out: [WinID: (display: DisplayID, frame: CGRect)] = [:]
+        for screen in screens.screens where screen.displayID != display && !fullscreenDisplays.contains(screen.displayID) {
+            let tree = activeSpace[screen.displayID].flatMap { trees[$0] }
+            guard tree?.windowIDs.isEmpty ?? true, tree?.workspaceFloat == nil else { continue }
+            out[WinID(UInt.max - UInt(screen.displayID))] = (screen.displayID, screens.tilingAreaAX(for: screen, outerGap: 0))
         }
+        return out
+    }
+
+    func moveDirection(_ dir: Direction) {
+        guard let (fid, tree) = activeTarget() else { return }
+        let empty = emptyDesktops(besides: tree.display)
+        let frames = visibleFrames().merging(empty.mapValues(\.frame)) { a, _ in a }
+        guard let next = BSPTree.adjacent(to: fid, direction: dir, frames: frames) else { return }
+        if tree.contains(next) {
+            tree.swap(fid, next)
+            retile(tree)
+            return
+        }
+        let target: BSPTree
+        if let display = empty[next]?.display {
+            target = ensureTree(space: activeSpace[display] ?? pseudoSpace(display), display: display)
+        } else if let t = treeContaining(next) {
+            target = t
+            target.focused = next              // land beside the neighbour, not the last-used window
+        } else { return }
+        detach(fid, from: tree)
+        insert(fid, into: target)
+        focusedID = fid
+        lastFocusedDisplay = target.display
+        retile(tree)
+        retile(target)
     }
 
     func resizeFocused(_ dir: Direction, _ px: CGFloat) {
@@ -113,45 +133,41 @@ extension WindowManager {
 
     func toggleFullscreen() {
         guard let (fid, tree) = activeTarget() else { return }
-        // Only one window is zoomed at a time, so zooming on a second monitor ends the first.
-        // Retile that one too or it stays full-size.
-        let previous = zoomedID.flatMap { treeContaining($0) }
-        zoomedID = (zoomedID == fid) ? nil : fid
-        emitHud(.zoom(on: zoomedID == fid))
-        if let previous, previous !== tree { retile(previous) }
+        tree.zoomed = tree.zoomed == fid ? nil : fid
+        emitHud(.zoom(on: tree.zoomed == fid))
         retile(tree)
     }
 
     func toggleFloatFocused() {
-        refreshActiveSpaces()
-        guard let fid = focusedID else { return }
-        let wasFloating = registry.isFloating(fid)
-        if registry.isFloating(fid) {
+        switch currentFocus() {
+        case .float(let fid):
             registry.setFloating(fid, false)
+            floatFrames.removeValue(forKey: fid)
             let display = displayForID(fid) ?? screens.displayIDs.first ?? 0
             let space = registry.window(for: fid).map { resolveSpace($0, display: display).space }
                 ?? activeSpace[display] ?? pseudoSpace(display)
             let tree = ensureTree(space: space, display: display)
-            // In workspace-float mode this window becomes the lone tiled one; toggle-off
-            // re-inserts it via the pre-existing-tiled path, so drop it from the float set.
+            // In workspace-float mode this window becomes the lone tiled one. Toggling the mode
+            // off keeps it tiled, so it is no longer one of the windows to bring back.
             tree.workspaceFloat?.floated.remove(fid)
             insert(fid, into: tree)
             retile(tree)
-        } else if let tree = treeContaining(fid), isActive(tree) {
-            // Route through detach (not raw tree.remove) so a zoomed window doesn't keep
-            // zoomedID set — otherwise unfloating it later re-applies the fullscreen
-            // override. newFocus: fid keeps focus on the window we just floated.
-            detach(fid, from: tree, newFocus: fid)
+            emitHud(.float(on: false))
+        case .tile(let fid, let tree):
+            detach(fid, from: tree, newFocus: fid)            // keep focus on the window we float
             registry.setFloating(fid, true)
+            floatFrames[fid] = registry.window(for: fid)?.frame
             // Re-floating a window that was manually tiled during workspace-float mode: put
             // it back in the set so toggle-off doesn't leave it stranded as a float.
             tree.workspaceFloat?.floated.insert(fid)
             retile(tree)
+            emitHud(.float(on: true))
+        case .unmanaged, .nothing:
+            return
         }
         // The focused window is now a float (or newly tiled) — retile's internal notify only
         // fires for windows in the retiled tree, so push the overlay update explicitly here.
         notifyFocusOverlay(pulse: false)
-        if registry.isFloating(fid) != wasFloating { emitHud(.float(on: !wasFloating)) }
     }
 
     /// Float the whole current desktop so windows drag freely; press again to snap every
@@ -172,21 +188,29 @@ extension WindowManager {
             let ids = tree.enterWorkspaceFloat()
             for id in ids {
                 registry.setFloating(id, true)
-                clearSlotBookkeeping(id, from: tree, newFocus: id)   // keep focus on the float
+                floatFrames[id] = registry.window(for: id)?.frame
+                clearSlotBookkeeping(id, newFocus: id)               // keep focus on the float
             }
             Log.logger.info("workspace float ON: floated \(ids.count) window(s) on space \(space)")
         } else {
-            // Deterministic order so leftover insertion order is stable across runs.
             var returning: [WinID] = []
+            var away: Set<WinID> = tree.workspaceFloat?.savedAway.filter { registry.isAway($0) } ?? []
+            // Deterministic order so leftover insertion order is stable across runs.
             for id in (tree.workspaceFloat?.floated ?? []).sorted(by: { $0.rawValue < $1.rawValue }) {
-                guard let window = registry.window(for: id), registry.isFloating(id),
-                      !registry.isMinimized(id) else { continue }   // closed/minimized while floating
+                guard let window = registry.window(for: id), registry.isFloating(id) else { continue }   // closed
+                if registry.isAway(id) {                            // minimized meanwhile: keep its place
+                    away.insert(id)
+                    continue
+                }
                 let (real, sticky) = resolveSpace(window, display: displayForID(id) ?? display)
                 if sticky || real != space { continue }             // dragged away → stays a float there
                 returning.append(id)
             }
-            for id in returning { registry.setFloating(id, false) }
-            tree.exitWorkspaceFloat(returning: returning,
+            for id in returning + Array(away) {
+                registry.setFloating(id, false)
+                floatFrames.removeValue(forKey: id)
+            }
+            tree.exitWorkspaceFloat(returning: returning, away: away,
                                     insertAt: InsertAt(rawValue: config.layout.insertAt) ?? .after,
                                     autoSplit: autoSplit, ratio: config.layout.defaultRatio)
             // Let the user's live focus win if it landed in the tree; else adopt the tree's
@@ -206,8 +230,7 @@ extension WindowManager {
     func focusModeToggle() {
         // i3's mod+space (cycle focus between tiled/floating) — minimal: focus a floating
         // window if a tiled one is focused, else focus the focused tree's window.
-        guard let fid = focusedID else { return }
-        if registry.isFloating(fid) {
+        if case .float = currentFocus() {
             if let (tiled, _) = preferredActiveFocus() { focus(windowID: tiled); emitHud(.focusMode(floating: false)) }
         } else if let float = registry.floating.filter(isVisibleFloat).min(by: { $0.rawValue < $1.rawValue }) {
             // Visible ones only: focusing a float on another desktop would switch to it.
@@ -217,7 +240,11 @@ extension WindowManager {
     }
 
     func closeFocused() {
-        liveFocusedWindow()?.close()   // destroyed notification cleans up the tree
+        switch currentFocus() {                              // the destroyed notification cleans up
+        case .tile(let id, _), .float(let id): registry.window(for: id)?.close()
+        case .unmanaged(let window):           window.close()
+        case .nothing:                         break
+        }
     }
 
     // MARK: - Desktops (Spaces)
@@ -371,7 +398,7 @@ extension WindowManager {
     }
 
     func dumpTree() {
-        guard let fid = focusedID, let tree = treeContaining(fid) else { return }
+        guard let tree = activeSpace[focusedDisplay()].flatMap({ trees[$0] }) else { return }
         Log.logger.info("display \(tree.display) space \(tree.space)\(isActive(tree) ? " (active)" : "") focused=\(String(describing: tree.focused))\n\(tree.root?.describe() ?? "<empty>")")
     }
 }

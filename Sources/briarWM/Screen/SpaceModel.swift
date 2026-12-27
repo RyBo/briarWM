@@ -14,6 +14,7 @@ struct SpaceInfo: Equatable {
     let id: SpaceID
     let type: Int
     var isUser: Bool { type == 0 }
+    static let fullscreenType = 4
 }
 
 /// The Space layout of a single display: its ordered list of Spaces (left → right)
@@ -36,7 +37,7 @@ struct DisplaySpaces: Equatable {
     /// True when a native-fullscreen window covers this display. Unlike the lock screen, the
     /// user is really working there, so the desktop behind it must not take commands.
     var currentIsFullscreen: Bool {
-        spaces.first { $0.id == currentSpace }?.type == 4
+        spaces.first { $0.id == currentSpace }?.type == SpaceInfo.fullscreenType
     }
 }
 
