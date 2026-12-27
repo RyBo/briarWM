@@ -107,6 +107,8 @@ final class WindowManager: AXEventSink {
     /// Hands the bezel HUD a mode change plus the target display's visible Cocoa frame. Fired
     /// from the mutation methods, which know the *resulting* state; see `emitHud`.
     var onHudEvent: ((HudEvent, CGRect) -> Void)?
+    /// Takes down a binding-mode bezel that is still showing when the mode ends.
+    var onHudDismiss: (() -> Void)?
     /// Deduplicated push of the derived sticky state (zoom / focused float / workspace float)
     /// to the status item, recomputed at the retile funnel so implicit clears are caught.
     var onStickyStateChanged: ((StickyState) -> Void)?
@@ -667,12 +669,12 @@ final class WindowManager: AXEventSink {
         onHudEvent?(event, screen.visibleFrame)
     }
 
-    /// The sticky modes currently in effect (a window zoomed, the focused window floating, or
-    /// any visible desktop in workspace-float mode). Internal so the status item can seed from
-    /// it before the first push.
+    /// The sticky modes in effect on the desktops you can see (a window zoomed, the focused
+    /// window floating, or the desktop in workspace-float mode). Internal so the status item
+    /// can seed from it before the first push.
     func currentStickyState() -> StickyState {
-        StickyState(zoomed: zoomedID != nil,
-                    focusedFloating: focusedID.map { registry.isFloating($0) } ?? false,
+        StickyState(zoomed: zoomedID.flatMap { treeContaining($0) }.map(isActive) ?? false,
+                    focusedFloating: focusedFloat() != nil,
                     workspaceFloating: trees.values.contains { isActive($0) && $0.workspaceFloat != nil })
     }
 

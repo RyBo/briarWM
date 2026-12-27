@@ -119,6 +119,7 @@ extension WindowManager {
 
     func toggleFloatFocused() {
         guard let fid = focusedID else { return }
+        let wasFloating = registry.isFloating(fid)
         if registry.isFloating(fid) {
             registry.setFloating(fid, false)
             let display = displayForID(fid) ?? screens.displayIDs.first ?? 0
@@ -145,7 +146,7 @@ extension WindowManager {
         // The focused window is now a float (or newly tiled) — retile's internal notify only
         // fires for windows in the retiled tree, so push the overlay update explicitly here.
         notifyFocusOverlay(pulse: false)
-        emitHud(.float(on: registry.isFloating(fid)))
+        if registry.isFloating(fid) != wasFloating { emitHud(.float(on: !wasFloating)) }
     }
 
     /// Float the whole current desktop so windows drag freely; press again to snap every
@@ -337,6 +338,7 @@ extension WindowManager {
         currentMode = Keymap.defaultMode
         applyKeymap()
         onModeChanged?(nil)
+        onHudDismiss?()                    // don't leave "Resize mode" up after leaving it
     }
 
     func dumpTree() {

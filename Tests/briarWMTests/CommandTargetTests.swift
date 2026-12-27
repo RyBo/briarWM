@@ -61,6 +61,21 @@ import Testing
         #expect(wm.zoomedID == nil)
     }
 
+    /// The menu-bar glyphs describe what's on screen, not a window left on another desktop.
+    @Test func stickyStateFollowsTheVisibleDesktop() {
+        let (wm, _, tiled, float) = makeManager()
+        wm.setFocused(tiled[0])
+        wm.zoomedID = tiled[0]
+        #expect(wm.currentStickyState().zoomed)
+        wm.activeSpace[Self.display] = Self.space + 1
+        #expect(!wm.currentStickyState().zoomed)
+
+        wm.setFocused(float)
+        #expect(wm.currentStickyState().focusedFloating)
+        wm.activeSpace[wm.screens.displayIDs.first ?? 0] = Self.space + 2
+        #expect(!wm.currentStickyState().focusedFloating)
+    }
+
     @Test func leavingAModeNotifiesTheMenuBar() {
         let wm = WindowManager(config: Config())
         var shown: String? = "resize"

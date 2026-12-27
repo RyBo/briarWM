@@ -55,8 +55,8 @@ struct StickyState: Equatable {
     var suffix: String {
         var s = ""
         if zoomed { s += "⛶" }
-        if focusedFloating { s += "~" }
-        if workspaceFloating { s += "≈" }
+        // Every window floats on a floated desktop, so "~" would add nothing there.
+        if workspaceFloating { s += "≈" } else if focusedFloating { s += "~" }
         return s
     }
 }

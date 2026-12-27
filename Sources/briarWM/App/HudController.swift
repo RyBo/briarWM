@@ -22,6 +22,7 @@ final class HudController {
     /// earlier bezel can't hide one that was re-shown in the meantime.
     private var generation = 0
     private var dismissTimer: Timer?
+    private var showingMode = false
 
     init(style: Hud) {
         self.style = style
@@ -82,6 +83,7 @@ final class HudController {
         guard style.enabled else { return }
         generation &+= 1
         dismissTimer?.invalidate()
+        if case .bindingMode = event { showingMode = true } else { showingMode = false }
 
         if let image = NSImage(systemSymbolName: event.symbolName, accessibilityDescription: event.title) {
             image.isTemplate = true
@@ -91,7 +93,7 @@ final class HudController {
             imageView.image = nil
             imageView.isHidden = true          // unresolved symbol → text only
         }
-        label.font = NSFont.systemFont(ofSize: style.fontSize, weight: .medium)
+        label.font = NSFont.systemFont(ofSize: fontSize, weight: .medium)
         label.stringValue = event.title
 
         effect.layoutSubtreeIfNeeded()
@@ -105,6 +107,14 @@ final class HudController {
         dismissTimer = Timer.scheduledTimer(withTimeInterval: style.hold, repeats: false) { [weak self] _ in
             self?.fadeOut(gen)
         }
+    }
+
+    /// Fade out early, but only a binding-mode bezel: any other event is still worth reading.
+    func dismissMode() {
+        guard showingMode else { return }
+        showingMode = false
+        dismissTimer?.invalidate()
+        fadeOut(generation)
     }
 
     /// Adopt a reloaded config. Disabling cancels any in-flight bezel and hides it right away;
@@ -158,6 +168,9 @@ final class HudController {
     }
 
     private var symbolConfig: NSImage.SymbolConfiguration {
-        NSImage.SymbolConfiguration(pointSize: style.fontSize, weight: .medium)
+        NSImage.SymbolConfiguration(pointSize: fontSize, weight: .medium)
     }
+
+    /// AppKit aborts on a negative symbol size, and the validator only warns about one.
+    private var fontSize: CGFloat { max(1, style.fontSize) }
 }

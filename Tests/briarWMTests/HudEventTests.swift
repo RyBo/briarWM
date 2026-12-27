@@ -40,7 +40,7 @@ import Testing
         #expect(StickyState(focusedFloating: true).suffix == "~")
         #expect(StickyState(workspaceFloating: true).suffix == "≈")
         // All three on: zoom, then focused float, then workspace float — regardless of order.
-        #expect(StickyState(zoomed: true, focusedFloating: true, workspaceFloating: true).suffix == "⛶~≈")
+        #expect(StickyState(zoomed: true, focusedFloating: true, workspaceFloating: true).suffix == "⛶≈")   // "≈" covers "~"
         #expect(StickyState(zoomed: true, workspaceFloating: true).suffix == "⛶≈")
     }
 }

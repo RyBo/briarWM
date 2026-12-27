@@ -61,6 +61,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let hud = HudController(style: config.hud)
         manager.onHudEvent = { [weak hud] event, visibleFrame in hud?.show(event, on: visibleFrame) }
+        manager.onHudDismiss = { [weak hud] in hud?.dismissMode() }
         self.hud = hud
 
         manager.onConfigReloaded = { [weak overlay, weak hud] cfg in
