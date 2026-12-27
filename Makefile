@@ -1,4 +1,8 @@
-.PHONY: build release test run check sign clean
+.PHONY: build release test run check app install cert sign clean
+
+# Certificate used to sign builds; `make cert` creates it.
+IDENTITY ?= briarWM-dev
+APPDIR ?= /Applications
 
 # Build the debug binary.
 build:
@@ -22,11 +26,24 @@ run: build
 check: build
 	.build/debug/briarWM --check-config $(CONFIG)
 
-# Self-sign the debug binary so the Accessibility (TCC) grant survives rebuilds.
-# One-time setup: create a self-signed code-signing cert named "briarWM-dev" in
-# Keychain Access (Certificate Assistant → Create a Certificate → Code Signing).
+# Build .build/briarWM.app: release binary, icon, Info.plist, signature.
+app:
+	IDENTITY="$(IDENTITY)" scripts/build-app.sh
+
+# Copy the app to /Applications (or APPDIR=~/Applications). Quit briarWM first.
+install: app
+	rm -rf "$(APPDIR)/briarWM.app"
+	ditto .build/briarWM.app "$(APPDIR)/briarWM.app"
+	@echo "installed $(APPDIR)/briarWM.app"
+
+# One-time setup: create the self-signed certificate that `make app` and `make sign` use, so
+# the Accessibility grant survives rebuilds.
+cert:
+	IDENTITY="$(IDENTITY)" scripts/make-cert.sh
+
+# Sign the debug binary with that certificate, for people who run it with `make run`.
 sign: build
-	codesign --force --sign briarWM-dev .build/debug/briarWM
+	codesign --force --sign "$(IDENTITY)" .build/debug/briarWM
 	@echo "signed; the Accessibility grant should now persist across rebuilds"
 
 clean:

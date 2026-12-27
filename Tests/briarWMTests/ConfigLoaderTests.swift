@@ -36,4 +36,26 @@ import Testing
     @Test func emptyFileHasNoUnknownKeys() throws {
         #expect(try ConfigLoader.unknownKeys(in: "").isEmpty)
     }
+
+    /// "Edit Config…" must give a new user a file to edit and never touch an existing one.
+    @Test func createIfMissingWritesTheExampleOnce() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("briarWM/config.yaml")
+        try ConfigLoader.createIfMissing(at: url)
+        #expect(try ConfigLoader.load(from: url) == ConfigLoader.bundledDefaults())
+
+        try "modifier: cmd".write(to: url, atomically: true, encoding: .utf8)
+        try ConfigLoader.createIfMissing(at: url)
+        #expect(try ConfigLoader.load(from: url).modifier == "cmd")
+    }
+
+    /// Opened from Finder, briarWM starts with a PATH that has no Homebrew in it.
+    @Test func execFindsHomebrewToolsWithoutReorderingThePath() {
+        let bare = WindowManager.execEnvironment(["PATH": "/usr/bin:/bin", "HOME": "/Users/me", "X": "1"])
+        #expect(bare["PATH"] == "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin:/Users/me/.local/bin")
+        #expect(bare["X"] == "1")
+        let full = WindowManager.execEnvironment(["PATH": "/opt/homebrew/bin:/usr/bin:/usr/local/bin"])
+        #expect(full["PATH"] == "/opt/homebrew/bin:/usr/bin:/usr/local/bin")
+    }
 }

@@ -44,7 +44,7 @@ enum HudEvent: Equatable {
 
 /// The sticky modes the menu-bar item advertises so a state you can't see (zoomed, a lone
 /// float, a floated desktop) stays visible. Recomputed at the retile funnel and pushed
-/// (deduplicated) to the status item; `suffix` is what gets appended to "🌿".
+/// (deduplicated) to the status item; `suffix` is what gets shown next to the menu-bar icon.
 struct StickyState: Equatable {
     var zoomed = false
     var focusedFloating = false
@@ -58,6 +58,14 @@ struct StickyState: Equatable {
         // Every window floats on a floated desktop, so "~" would add nothing there.
         if workspaceFloating { s += "≈" } else if focusedFloating { s += "~" }
         return s
+    }
+
+    /// The same thing in words, for VoiceOver and the tooltip. nil when nothing is on.
+    var spoken: String? {
+        var parts: [String] = []
+        if zoomed { parts.append("zoomed") }
+        if workspaceFloating { parts.append("desktop floating") } else if focusedFloating { parts.append("floating") }
+        return parts.isEmpty ? nil : parts.joined(separator: ", ")
     }
 }
 

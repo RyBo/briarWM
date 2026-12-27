@@ -43,4 +43,10 @@ import Testing
         #expect(StickyState(zoomed: true, focusedFloating: true, workspaceFloating: true).suffix == "⛶≈")   // "≈" covers "~"
         #expect(StickyState(zoomed: true, workspaceFloating: true).suffix == "⛶≈")
     }
+
+    @Test func stickyStateInWordsMatchesTheGlyphs() {
+        #expect(StickyState().spoken == nil)
+        #expect(StickyState(zoomed: true, focusedFloating: true).spoken == "zoomed, floating")
+        #expect(StickyState(focusedFloating: true, workspaceFloating: true).spoken == "desktop floating")
+    }
 }
