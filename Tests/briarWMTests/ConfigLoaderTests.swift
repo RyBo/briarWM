@@ -23,11 +23,13 @@ import Testing
         gaps: { inner_gap: 4, outer: 2 }
         layout: { default_ratio: 0.5, autosplit: vertical }
         keybindings: { "alt+h": "focus left" }
+        rules: [{ match: { bundle_id: a.b, title_regx: x }, floating: true }]
         """
         #expect(try ConfigLoader.unknownKeys(in: yaml) == [
             "unknown key \"gap\"",
             "unknown key \"gaps.inner_gap\"",
             "unknown key \"layout.autosplit\"",
+            "unknown key \"rules[0].match.title_regx\"",
         ])
     }
 

@@ -26,7 +26,9 @@ struct Keymap {
 
     private static func compile(_ binds: [String: String], defaultMod: String) -> [KeyCombo: Action] {
         var out: [KeyCombo: Action] = [:]
-        for (keyString, actionString) in binds {
+        // Sorted so that two spellings of one key ("alt+h" and "mod+h") resolve the same way
+        // on every launch. The validator reports the clash.
+        for (keyString, actionString) in binds.sorted(by: { $0.key < $1.key }) {
             guard let combo = KeyCombo.parse(keyString, defaultMod: defaultMod) else {
                 Log.logger.warning("invalid key binding key: \(keyString)")
                 continue

@@ -49,11 +49,21 @@ enum ConfigLoader {
             guard let section = value as? [String: Any] else { return [] }
             return section.keys.filter { !known.contains($0) }.sorted().map { "unknown key \"\(path)\($0)\"" }
         }
-        return unknown(root, known: Config.CodingKeys.allCases.map(\.rawValue), path: "")
-            + unknown(root["gaps"], known: Gaps.CodingKeys.allCases.map(\.rawValue), path: "gaps.")
-            + unknown(root["layout"], known: LayoutOptions.CodingKeys.allCases.map(\.rawValue), path: "layout.")
-            + unknown(root["focus_indicator"], known: FocusIndicator.CodingKeys.allCases.map(\.rawValue), path: "focus_indicator.")
-            + unknown(root["floating"], known: FloatingRules.CodingKeys.allCases.map(\.rawValue), path: "floating.")
+        func names<K: CodingKey & CaseIterable>(_: K.Type) -> [String] { K.allCases.map(\.stringValue) }
+
+        var out = unknown(root, known: names(Config.CodingKeys.self), path: "")
+        out += unknown(root["gaps"], known: names(Gaps.CodingKeys.self), path: "gaps.")
+        out += unknown(root["layout"], known: names(LayoutOptions.CodingKeys.self), path: "layout.")
+        out += unknown(root["focus_indicator"], known: names(FocusIndicator.CodingKeys.self), path: "focus_indicator.")
+        out += unknown(root["floating"], known: names(FloatingRules.CodingKeys.self), path: "floating.")
+        // A typo inside `match` widens the rule: `title_regx` leaves only the bundle id, so the
+        // whole app floats.
+        for (index, rule) in (root["rules"] as? [Any] ?? []).enumerated() {
+            out += unknown(rule, known: ["match", "floating"], path: "rules[\(index)].")
+            let match = (rule as? [String: Any])?["match"]
+            out += unknown(match, known: names(Match.CodingKeys.self), path: "rules[\(index)].match.")
+        }
+        return out
     }
 
     /// Decode a specific config file, throwing on read/parse failure.
