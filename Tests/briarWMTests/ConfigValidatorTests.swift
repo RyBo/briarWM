@@ -96,10 +96,36 @@ import Testing
 
     @Test func modeBindingsAreValidatedWithModeContext() {
         var c = Config()
-        c.modes = ["resize": ["h": "resiez left"]]
+        c.modes = ["resize": ["h": "resiez left", "escape": "mode default"]]
         let issues = ConfigValidator.issues(in: c)
         #expect(issues.count == 1)
         #expect(issues[0].contains("modes.resize"))
+    }
+
+    /// Entering a mode drops every other hotkey, so one you can't leave locks the keyboard out.
+    @Test func modeWithNoWayOutIsFlagged() {
+        var c = Config()
+        c.modes = ["resize": ["h": "resize left 40"]]
+        #expect(ConfigValidator.issues(in: c).count == 1)
+        c.modes["resize"]?["escape"] = "mode default"
+        #expect(ConfigValidator.issues(in: c).isEmpty)
+    }
+
+    @Test func twoSpellingsOfOneKeyAreFlagged() {
+        var c = Config()
+        c.keybindings = ["mod+h": "focus left", "alt+h": "focus right"]
+        #expect(ConfigValidator.issues(in: c).count == 1)
+        c.modifier = "ctrl"                       // now they differ
+        #expect(ConfigValidator.issues(in: c).isEmpty)
+    }
+
+    @Test func unusableGapsAndModeNamesAreFlagged() {
+        var c = Config()
+        c.gaps = Gaps(inner: -30, outer: 5000)
+        #expect(ConfigValidator.issues(in: c).count == 2)
+        c = Config()
+        c.modes = ["Resize": ["escape": "mode default"], "default": ["mod+x": "close"]]
+        #expect(ConfigValidator.issues(in: c).count == 2)
     }
 
     @Test func badRegexesAreFlagged() {

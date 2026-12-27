@@ -114,10 +114,15 @@ final class BSPTree {
 
         let oldLeaf = BSPNode(leaf: oldWin)
         let (first, second) = (insertAt == .after) ? (oldLeaf, node) : (node, oldLeaf)
-        let split = BSPNode(split: orientation, ratio: ratio, first: first, second: second)
+        // Same limits as `resize`: a config typo like `default_ratio: 5` must not make a window
+        // wider than the screen or zero points wide.
+        let split = BSPNode(split: orientation, ratio: Self.clampRatio(ratio), first: first, second: second)
         replace(target, with: split)
         focused = node.leftmostLeaf().windowID
     }
+
+    private static let minRatio = 0.05
+    static func clampRatio(_ r: Double) -> Double { r.isFinite ? max(minRatio, min(1 - minRatio, r)) : 0.5 }
 
     private func autoOrientation(_ frame: CGRect?, autoSplit: AutoSplit) -> Orientation {
         switch autoSplit {
@@ -178,36 +183,44 @@ final class BSPTree {
 
     // MARK: - Focus (geometry-based)
 
-    /// Nearest leaf whose center lies in the half-plane toward `direction`.
-    func adjacent(to win: WinID, direction: Direction, frames: [WinID: CGRect]) -> WinID? {
+    /// The window a person would point at when asked "what's to the `direction` of this one".
+    /// Needs only `frames`, which may span several trees.
+    ///
+    /// A neighbour has to lie past the edge facing `direction`. Among those, one level with
+    /// the source beats one off to the side, then the nearest edge wins, then the longest
+    /// shared border, then the topmost and leftmost. Comparing edges rather than centers is
+    /// what lets a short window reach the tall one beside it, and the last rules make a tie
+    /// give the same answer every time instead of following dictionary order.
+    static func adjacent(to win: WinID, direction: Direction, frames: [WinID: CGRect]) -> WinID? {
         guard let src = frames[win] else { return nil }
-        let sc = CGPoint(x: src.midX, y: src.midY)
-        var best: WinID?
-        var bestScore = CGFloat.greatestFiniteMagnitude
-        for (id, rect) in frames where id != win {
-            let c = CGPoint(x: rect.midX, y: rect.midY)
-            let inHalfPlane: Bool
+        let slack: CGFloat = 2          // frames are rounded to whole points
+        let horizontal = direction.orientation == .horizontal
+
+        /// Lower is better, compared left to right.
+        func score(_ r: CGRect) -> [CGFloat]? {
+            let distance: CGFloat
             switch direction {
-            case .left:  inHalfPlane = c.x < sc.x - 0.5
-            case .right: inHalfPlane = c.x > sc.x + 0.5
-            case .up:    inHalfPlane = c.y < sc.y - 0.5   // AX top-left: up = smaller y
-            case .down:  inHalfPlane = c.y > sc.y + 0.5
+            case .left:  distance = src.minX - r.maxX
+            case .right: distance = r.minX - src.maxX
+            case .up:    distance = src.minY - r.maxY     // AX top-left: up = smaller y
+            case .down:  distance = r.minY - src.maxY
             }
-            guard inHalfPlane else { continue }
-            let dx = abs(c.x - sc.x)
-            let dy = abs(c.y - sc.y)
-            let isHorizontal = (direction == .left || direction == .right)
-            let travel = isHorizontal ? dx : dy        // distance in the direction of motion
-            let misalignment = isHorizontal ? dy : dx  // off-axis offset
-            // Weight misalignment heavily so we prefer the window directly in line,
-            // not one that merely happens to be closer along the travel axis.
-            let score = misalignment * 2.0 + travel
-            if score < bestScore {
-                bestScore = score
-                best = id
-            }
+            guard distance >= -slack else { return nil }
+            let shared = horizontal ? min(src.maxY, r.maxY) - max(src.minY, r.minY)
+                                    : min(src.maxX, r.maxX) - max(src.minX, r.minX)
+            let level = shared > slack
+            // `shared` is negative for a window off to the side, so it also ranks those by
+            // how far off they are.
+            return [level ? 0 : 1, max(0, distance), -shared, r.minY, r.minX]
         }
-        return best
+
+        let ranked = frames.compactMap { id, rect -> (id: WinID, score: [CGFloat])? in
+            guard id != win, let s = score(rect) else { return nil }
+            return (id, s)
+        }
+        return ranked.min { a, b in
+            a.score == b.score ? a.id.rawValue < b.id.rawValue : a.score.lexicographicallyPrecedes(b.score)
+        }?.id
     }
 
     // MARK: - Move / swap
@@ -275,17 +288,20 @@ final class BSPTree {
 
     // MARK: - Balance / toggle
 
-    /// Reset every split ratio to 0.5.
+    /// Give every window the same area. Each split is shared by window count, since an even
+    /// 50/50 at every level is what opening windows already produces: one large, the rest
+    /// halving each time.
     func balance() {
         if let r = root { balanceNode(r) }
     }
 
-    private func balanceNode(_ n: BSPNode) {
-        if case .split(let o, _, let a, let b) = n.kind {
-            n.kind = .split(orientation: o, ratio: 0.5, first: a, second: b)
-            balanceNode(a)
-            balanceNode(b)
-        }
+    /// Returns the number of windows under `n`.
+    @discardableResult
+    private func balanceNode(_ n: BSPNode) -> Int {
+        guard case .split(let o, _, let a, let b) = n.kind else { return 1 }
+        let left = balanceNode(a), right = balanceNode(b)
+        n.kind = .split(orientation: o, ratio: Double(left) / Double(left + right), first: a, second: b)
+        return left + right
     }
 
     /// Flip the orientation of the focused window's parent split.
@@ -303,7 +319,7 @@ final class BSPTree {
     func applyPreset(_ preset: LayoutPreset, mainRatio: Double = 0.6) {
         let ids = root?.leafWindowIDs() ?? []
         guard !ids.isEmpty else { return }
-        root = preset.build(ids, mainRatio: mainRatio)
+        root = preset.build(ids, mainRatio: Self.clampRatio(mainRatio))
         layoutPreset = preset
         // The window set is unchanged, so `focused` stays valid; re-point defensively.
         if let f = focused, root?.findLeaf(f) == nil {

@@ -46,10 +46,14 @@ unavailable, briarWM falls back to one tree per display.
 
 ```sh
 make build                                              # or: swift build
-cp config.example.yaml ~/.config/briarWM/config.yaml    # if you don't have one yet
+mkdir -p ~/.config/briarWM
+cp config.example.yaml ~/.config/briarWM/config.yaml    # optional, to customize
 make check                                              # validate the config
 .build/debug/briarWM                                    # launch
 ```
+
+With no config file, briarWM uses the settings and keybindings in `config.example.yaml`,
+which is compiled into the binary.
 
 On first launch briarWM asks for Accessibility permission. Grant it in
 System Settings > Privacy & Security > Accessibility, enable briarWM, then relaunch.
@@ -93,7 +97,7 @@ floating:
 `mod` (or i3's `$mod`) in a binding expands to whatever `modifier:` says, so switching
 to `cmd` is a one-line change. Spelling the modifier out (`"alt+h"`) works too.
 
-`make check` validates more than YAML syntax. It fails on unknown modifier names, bad
+`make check` validates more than YAML syntax. It fails on unknown keys and modifier names, bad
 `insert_at` / `auto_split` / `preset_cycle` values, bindings whose key or action doesn't
 parse, `mode` actions that reference undefined modes, and regexes that don't compile.
 
@@ -108,7 +112,7 @@ parse, `mode` actions that reference undefined modes, and regexes that don't com
 | cycle preset layouts | `mod+t` (order set by `layout.preset_cycle`) |
 | resize (direct) | `mod+ctrl+arrows` (expand toward the arrow, shrink if flush to that edge) |
 | resize mode (modal) | `mod+r`, then `h/j/k/l`, `escape` to exit |
-| balance ratios | `mod+shift+e` |
+| give every window the same area | `mod+shift+e` |
 | fullscreen (zoom) | `mod+f` |
 | toggle floating | `mod+shift+space` |
 | float whole desktop (again snaps back) | `mod+ctrl+space` |

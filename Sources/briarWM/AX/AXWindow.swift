@@ -27,11 +27,13 @@ struct AXWindow: Equatable {
     var isResizable: Bool { AXClient.isSettable(element, kAXSizeAttribute as String) }
 
     /// False once the underlying window is gone. Reads `kAXRole` and treats a destroyed
-    /// element (`.invalidUIElement`) or a dead/unresponsive app (`.cannotComplete`) as dead.
+    /// element (`.invalidUIElement`) as dead. `.cannotComplete` only means the app didn't
+    /// answer in time, so a hung app keeps its windows unless its process is really gone.
     /// A merely hidden / off-Space / occluded window answers `.success` → still alive.
     var exists: Bool {
         switch AXClient.attributeError(element, kAXRoleAttribute as String) {
-        case .invalidUIElement, .cannotComplete: return false
+        case .invalidUIElement: return false
+        case .cannotComplete: return kill(pid, 0) == 0 || errno != ESRCH
         default: return true
         }
     }
