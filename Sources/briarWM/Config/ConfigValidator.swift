@@ -60,6 +60,17 @@ enum ConfigValidator {
         out += bindingIssues(config.keybindings, context: "keybindings", config: config)
         for (name, binds) in config.modes.sorted(by: { $0.key < $1.key }) {
             out += bindingIssues(binds, context: "modes.\(name)", config: config)
+            // Entering a mode unregisters every other hotkey, so a mode you can't leave locks
+            // you out until briarWM is restarted.
+            if !binds.contains(where: { key, value in
+                guard KeyCombo.parse(key, defaultMod: config.modifier) != nil else { return false }
+                switch Action.parse(value) {
+                case .exitMode, .enterMode, .reload, .restart: return true
+                default: return false
+                }
+            }) {
+                out.append("modes.\(name): no way out, bind a key such as \"escape\" to \"mode default\"")
+            }
         }
 
         for pattern in config.floating.titleRegex where !isValidRegex(pattern) {

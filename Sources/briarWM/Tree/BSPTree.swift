@@ -179,7 +179,8 @@ final class BSPTree {
     // MARK: - Focus (geometry-based)
 
     /// Nearest leaf whose center lies in the half-plane toward `direction`.
-    func adjacent(to win: WinID, direction: Direction, frames: [WinID: CGRect]) -> WinID? {
+    /// Needs only `frames`, which may span several trees.
+    static func adjacent(to win: WinID, direction: Direction, frames: [WinID: CGRect]) -> WinID? {
         guard let src = frames[win] else { return nil }
         let sc = CGPoint(x: src.midX, y: src.midY)
         var best: WinID?

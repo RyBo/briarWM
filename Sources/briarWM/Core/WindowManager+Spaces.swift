@@ -174,8 +174,10 @@ extension WindowManager {
     /// Space through the locked interval lets `resync()` restore tiling cleanly on unlock.
     func refreshActiveSpaces() {
         if spaces.isAvailable {
-            for ds in spaces.displayLayout() where ds.currentIsUserSpace {
+            for ds in spaces.displayLayout() {
                 guard let d = ds.displayID else { continue }
+                if ds.currentIsFullscreen { fullscreenDisplays.insert(d) } else { fullscreenDisplays.remove(d) }
+                guard ds.currentIsUserSpace else { continue }
                 if let old = activeSpace[d], old != ds.currentSpace { lastSpace[d] = old }
                 activeSpace[d] = ds.currentSpace
             }
@@ -281,6 +283,8 @@ extension WindowManager {
         refreshActiveSpaces()
         let valid = Set(screens.displayIDs)
         guard !valid.isEmpty else { return }   // every display gone (system sleeping): keep trees intact
+        fullscreenDisplays.formIntersection(valid)
+        if let last = lastFocusedDisplay, !valid.contains(last) { lastFocusedDisplay = nil }
 
         // Park trees whose display vanished instead of destroying their layout. They leave
         // `trees` (so they never retile) and wait in `parkedTrees` for the monitor to return.

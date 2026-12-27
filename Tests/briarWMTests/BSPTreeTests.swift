@@ -120,10 +120,10 @@ import Foundation
             WinID(3): CGRect(x: 500, y: 400, width: 500, height: 400),
         ]
         let t = BSPTree(display: 1)
-        #expect(t.adjacent(to: WinID(2), direction: .left, frames: frames) == WinID(1))
-        #expect(t.adjacent(to: WinID(2), direction: .down, frames: frames) == WinID(3))
-        #expect(t.adjacent(to: WinID(3), direction: .up, frames: frames) == WinID(2))
-        #expect(t.adjacent(to: WinID(1), direction: .left, frames: frames) == nil)
+        #expect(BSPTree.adjacent(to: WinID(2), direction: .left, frames: frames) == WinID(1))
+        #expect(BSPTree.adjacent(to: WinID(2), direction: .down, frames: frames) == WinID(3))
+        #expect(BSPTree.adjacent(to: WinID(3), direction: .up, frames: frames) == WinID(2))
+        #expect(BSPTree.adjacent(to: WinID(1), direction: .left, frames: frames) == nil)
     }
 
     @Test func swapReordersLeaves() {

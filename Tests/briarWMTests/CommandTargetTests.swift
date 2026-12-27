@@ -12,10 +12,6 @@ import Testing
     private func makeManager() -> (wm: WindowManager, tree: BSPTree, tiled: [WinID], float: WinID) {
         let wm = WindowManager(config: Config())
         wm.activeSpace[Self.display] = Self.space
-        // A dummy element has no frame or window-server id, so it resolves to the first real
-        // display's pseudo-Space. Mark that as showing to make the float count as visible.
-        let fallback = wm.screens.displayIDs.first ?? 0
-        wm.activeSpace[fallback] = wm.pseudoSpace(fallback)
         let tree = wm.ensureTree(space: Self.space, display: Self.display)
         func dummy(_ pid: pid_t) -> WinID {
             wm.registry.register(AXWindow(element: AXUIElementCreateApplication(pid), pid: pid))
@@ -69,11 +65,61 @@ import Testing
         #expect(wm.currentStickyState().zoomed)
         wm.activeSpace[Self.display] = Self.space + 1
         #expect(!wm.currentStickyState().zoomed)
-
+        #expect(!wm.currentStickyState().focusedFloating)
         wm.setFocused(float)
         #expect(wm.currentStickyState().focusedFloating)
-        wm.activeSpace[wm.screens.displayIDs.first ?? 0] = Self.space + 2
-        #expect(!wm.currentStickyState().focusedFloating)
+    }
+
+    /// Two monitors: nothing on the second may send commands or focus to the first.
+    private func makeTwoMonitors() -> (wm: WindowManager, left: [WinID], right: [WinID], rightTree: BSPTree) {
+        let (wm, _, left, _) = makeManager()
+        let display = Self.display + 1, space = Self.space + 1
+        wm.activeSpace[display] = space
+        let tree = wm.ensureTree(space: space, display: display)
+        let right = [910_001, 910_002].map { (pid: pid_t) in
+            wm.registry.register(AXWindow(element: AXUIElementCreateApplication(pid), pid: pid))
+        }
+        right.forEach { tree.insert($0) }
+        return (wm, left, right, tree)
+    }
+
+    @Test func emptyDesktopKeepsFocusOnItsOwnMonitor() {
+        let (wm, _, right, tree) = makeTwoMonitors()
+        wm.setFocused(right[0])
+        wm.activeSpace[tree.display] = 999_050          // switch to a desktop with no windows
+        #expect(wm.activeTarget() == nil)
+        wm.repairFocusCache(moveFocus: true)
+        #expect(wm.focusedID == nil)
+        #expect(wm.focusedDisplay() == tree.display)
+    }
+
+    @Test func nativeFullscreenHidesTheDesktopBehindIt() {
+        let (wm, _, right, tree) = makeTwoMonitors()
+        wm.setFocused(right[0])
+        #expect(wm.activeTarget()?.0 == right[0])
+        wm.fullscreenDisplays = [tree.display]
+        #expect(wm.activeTarget() == nil)
+        #expect(!wm.isActive(tree))
+    }
+
+    @Test func movingToAnotherMonitorLandsBesideTheNeighbour() {
+        let (wm, left, right, tree) = makeTwoMonitors()
+        tree.focused = right[1]
+        // left[1] sits just left of right[0]; right[1] is further away.
+        wm.desiredFrames = [left[0]: CGRect(x: 0, y: 0, width: 100, height: 100),
+                            left[1]: CGRect(x: 100, y: 0, width: 100, height: 100),
+                            right[0]: CGRect(x: 200, y: 0, width: 100, height: 100),
+                            right[1]: CGRect(x: 300, y: 0, width: 100, height: 100)]
+        wm.setFocused(left[1])
+        wm.moveDirection(.right)
+        #expect(tree.windowIDs == [right[0], left[1], right[1]])
+        #expect(wm.focusedDisplay() == tree.display)
+    }
+
+    @Test func fallbackSpacesNeverMatchRealOnes() {
+        let wm = WindowManager(config: Config())
+        #expect(wm.pseudoSpace(3) != 3)
+        #expect(wm.pseudoSpace(3) != wm.pseudoSpace(4))
     }
 
     @Test func leavingAModeNotifiesTheMenuBar() {
