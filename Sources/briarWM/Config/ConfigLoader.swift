@@ -21,6 +21,15 @@ enum ConfigLoader {
         }
     }
 
+    /// Write the commented example config where the user's config belongs, unless one is
+    /// already there. Someone who installed the app has no checkout to copy it from.
+    static func createIfMissing(at url: URL = configURL) throws {
+        guard !FileManager.default.fileExists(atPath: url.path) else { return }
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        try Data(PackageResources.config_example_yaml).write(to: url, options: .withoutOverwriting)
+    }
+
     /// Load the user config. A missing file is a valid state (defaults); a file that
     /// exists but fails to read or parse throws, so callers that already hold a working
     /// config (hot reload) can keep it instead of silently reverting to defaults.

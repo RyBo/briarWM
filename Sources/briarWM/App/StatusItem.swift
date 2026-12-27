@@ -1,10 +1,12 @@
 import AppKit
 
-/// Optional menu-bar presence: shows the active mode and config errors, offers reload / quit.
-final class StatusItemController {
+/// Menu-bar presence: shows the active mode and config errors, and holds the few commands
+/// that need no keyboard.
+final class StatusItemController: NSObject, NSMenuDelegate {
     private let item: NSStatusItem
     private unowned let manager: WindowManager
-    private let errorItem: NSMenuItem
+    private let errorItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let loginItem = NSMenuItem(title: "Open at Login", action: #selector(toggleLogin), keyEquivalent: "")
     private var mode: String?
     private var configError: String?
     private var sticky = StickyState()
@@ -12,62 +14,115 @@ final class StatusItemController {
     init(manager: WindowManager) {
         self.manager = manager
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        item.button?.title = "🌿"
+        super.init()
 
+        item.button?.image = Self.icon
+        item.button?.imagePosition = .imageLeading
+
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
         let menu = NSMenu()
-        let header = NSMenuItem(title: "briarWM", action: nil, keyEquivalent: "")
-        header.isEnabled = false
-        menu.addItem(header)
-
-        errorItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-        errorItem.isEnabled = false
+        menu.delegate = self
+        menu.autoenablesItems = false
+        menu.addItem(disabled(NSMenuItem(title: ["briarWM", version].compactMap { $0 }.joined(separator: " "),
+                                         action: nil, keyEquivalent: "")))
         errorItem.isHidden = true
-        menu.addItem(errorItem)
+        menu.addItem(disabled(errorItem))
         menu.addItem(.separator())
-
-        let reload = NSMenuItem(title: "Reload Config", action: #selector(reload), keyEquivalent: "r")
-        reload.target = self
-        menu.addItem(reload)
-
-        let quit = NSMenuItem(title: "Quit briarWM", action: #selector(quit), keyEquivalent: "q")
-        quit.target = self
-        menu.addItem(quit)
+        menu.addItem(command("Edit Config…", #selector(editConfig), ","))
+        menu.addItem(command("Reload Config", #selector(reload), "r"))
+        menu.addItem(command("Show Log", #selector(showLog)))
+        menu.addItem(.separator())
+        if LoginItem.isSupported {
+            loginItem.target = self
+            menu.addItem(loginItem)
+        }
+        menu.addItem(command("Quit briarWM", #selector(quit), "q"))
         item.menu = menu
 
         manager.onModeChanged = { [weak self] mode in
             self?.mode = mode
-            self?.refreshTitle()
+            self?.refresh()
         }
         manager.onConfigError = { [weak self] message in
             self?.showConfigError(message)
         }
         manager.onStickyStateChanged = { [weak self] state in
             self?.sticky = state
-            self?.refreshTitle()
+            self?.refresh()
         }
         // Seed from the current state: this controller is built after `manager.start()`, so a
         // launch-time push (e.g. a persisted workspace-float restore) fired into a nil closure.
         sticky = manager.currentStickyState()
-        refreshTitle()
+        refresh()
     }
 
     /// Show a config load failure in the menu bar (first line in the menu, full error in
     /// the tooltip), or clear it (`message == nil`) once a reload succeeds.
     func showConfigError(_ message: String?) {
-        configError = message.map { $0.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? "" }
-        errorItem.isHidden = configError == nil
-        errorItem.title = configError.map { "⚠︎ Config error: \($0)" } ?? ""
-        item.button?.toolTip = message
-        refreshTitle()
+        configError = message
+        let firstLine = message?.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? ""
+        errorItem.isHidden = message == nil
+        errorItem.title = "⚠︎ Config error: \(firstLine)"
+        refresh()
     }
 
-    private func refreshTitle() {
-        var title = configError == nil ? "🌿" : "🌿⚠︎"
-        if !sticky.suffix.isEmpty { title += " \(sticky.suffix)" }
-        if let mode { title += " \(mode)" }
-        item.button?.title = title
+    /// The login item can be changed in System Settings, so read it each time the menu opens.
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        loginItem.state = LoginItem.isEnabled ? .on : .off
     }
 
+    private func refresh() {
+        guard let button = item.button else { return }
+        button.title = [configError == nil ? nil : "⚠︎", sticky.suffix.isEmpty ? nil : sticky.suffix, mode]
+            .compactMap { $0 }.map { " \($0)" }.joined()
+        let words = [configError == nil ? nil : "config error", sticky.spoken, mode.map { "\($0) mode" }]
+            .compactMap { $0 }.joined(separator: ", ")
+        button.setAccessibilityLabel(words.isEmpty ? "briarWM" : "briarWM, \(words)")
+        button.toolTip = configError ?? (words.isEmpty ? nil : words)
+    }
+
+    /// A template image, so macOS tints it for light, dark and highlighted menu bars.
+    private static let icon: NSImage = {
+        let side = BrandMark.gridSize
+        let image = NSImage(size: NSSize(width: side, height: side), flipped: false) { rect in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+            BrandMark.draw(in: ctx, rect: rect)
+            return true
+        }
+        image.isTemplate = true
+        return image
+    }()
+
+    private func command(_ title: String, _ action: Selector, _ key: String = "") -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        item.target = self
+        return item
+    }
+
+    private func disabled(_ item: NSMenuItem) -> NSMenuItem {
+        item.isEnabled = false
+        return item
+    }
+
+    @objc private func editConfig() {
+        do {
+            try ConfigLoader.createIfMissing()
+        } catch {
+            Log.logger.error("could not create \(ConfigLoader.configURL.path): \(error)")
+            return
+        }
+        open(ConfigLoader.configURL)
+    }
+
+    @objc private func showLog() { open(Log.logFileURL) }
     @objc private func reload() { manager.reload() }
+    @objc private func toggleLogin() { LoginItem.toggle() }
     @objc private func quit() { NSApp.terminate(nil) }
+
+    /// Many Macs have no app assigned to .yaml, and opening one then does nothing.
+    private func open(_ url: URL) {
+        if NSWorkspace.shared.open(url) { return }
+        let textEdit = URL(fileURLWithPath: "/System/Applications/TextEdit.app")
+        NSWorkspace.shared.open([url], withApplicationAt: textEdit, configuration: NSWorkspace.OpenConfiguration())
+    }
 }

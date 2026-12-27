@@ -312,7 +312,19 @@ extension WindowManager {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/bin/sh")
         task.arguments = ["-c", command]
+        task.environment = Self.execEnvironment(ProcessInfo.processInfo.environment)
         do { try task.run() } catch { Log.logger.error("exec failed: \(command): \(error)") }
+    }
+
+    /// An app opened from Finder or at login gets only the system's PATH, so a config that
+    /// works from a terminal would fail to find Homebrew tools. Add the usual places.
+    static func execEnvironment(_ base: [String: String]) -> [String: String] {
+        var env = base
+        var path = (base["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin").split(separator: ":").map(String.init)
+        let extra = ["/opt/homebrew/bin", "/usr/local/bin"] + (base["HOME"].map { ["\($0)/.local/bin"] } ?? [])
+        path += extra.filter { !path.contains($0) }
+        env["PATH"] = path.joined(separator: ":")
+        return env
     }
 
     func reload() {

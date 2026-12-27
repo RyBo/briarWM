@@ -28,7 +28,7 @@ unavailable, briarWM falls back to one tree per display.
 - Minimize reflow. Minimizing fills the slot and restores it on un-minimize.
 - YAML config with hot reload. A valid config applies on save. A broken one keeps your
   current settings and flags the error in the menu bar.
-- Menu-bar status item, runs as a background accessory with no Dock icon.
+- A real app with a menu-bar item and Open at Login, and no Dock icon.
 
 ## Requirements
 
@@ -45,19 +45,23 @@ unavailable, briarWM falls back to one tree per display.
 ## Install
 
 ```sh
-make build                                              # or: swift build
-mkdir -p ~/.config/briarWM
-cp config.example.yaml ~/.config/briarWM/config.yaml    # optional, to customize
-make check                                              # validate the config
-.build/debug/briarWM                                    # launch
+make cert       # once per Mac: a self-signed certificate for the builds
+make install    # build briarWM.app and copy it to /Applications
+open /Applications/briarWM.app
 ```
 
-With no config file, briarWM uses the settings and keybindings in `config.example.yaml`,
-which is compiled into the binary.
+On first launch briarWM asks for Accessibility permission. Enable briarWM in
+System Settings > Privacy & Security > Accessibility and it restarts itself, adopts your
+open windows, and tiles them.
 
-On first launch briarWM asks for Accessibility permission. Grant it in
-System Settings > Privacy & Security > Accessibility, enable briarWM, then relaunch.
-It adopts your open windows and tiles them.
+macOS ties that permission to the app's signature. With the certificate from `make cert`
+the signature stays the same, so the permission survives rebuilds. If you skip it the app
+still works, but every rebuild asks again.
+
+The menu-bar icon has Edit Config, Reload Config, Show Log, and Open at Login. Edit Config
+creates `~/.config/briarWM/config.yaml` from the example the first time. With no config
+file, briarWM uses the settings and keybindings in `config.example.yaml`, which is compiled
+into the app.
 
 Launching briarWM rearranges the windows on your active Space. Apps that can't be tiled
 (System Settings, fixed-size dialogs, native fullscreen) are left floating.
@@ -135,13 +139,15 @@ make build     # swift build
 make test      # swift-testing unit suite (pure tree/layout/geometry/keycodes/config)
 make run       # build and run in the foreground
 make check CONFIG=path/to/config.yaml
-make sign      # self-sign so the Accessibility grant survives rebuilds
+make app       # build .build/briarWM.app
+make sign      # sign the debug binary with the `make cert` certificate
 ```
 
-macOS keys the Accessibility grant to the binary's signature, which changes on every
-`swift build`. To keep the grant across rebuilds, create a self-signed Code Signing
-certificate named `briarWM-dev` (Keychain Access > Certificate Assistant), then run
-`make sign` after building.
+`make run` starts the debug binary, which needs its own Accessibility permission. Run
+`make cert` once and `make sign` after building to keep it. Only one briarWM runs at a time,
+so quit the app first.
+
+The icon is drawn in code (`Sources/briarWM/App/BrandMark.swift`) and rendered by `make app`.
 
 Follow the branch and commit conventions in [`AGENTS.md`](AGENTS.md): work on a feature
 branch, never commit straight to `main`.
@@ -159,7 +165,7 @@ Sources/briarWM/
   Command/   Action, CommandRouter               # command vocabulary + dispatch
   Core/      WindowManager, WindowRegistry       # the orchestrator
   Lifecycle/ AppWatcher                          # NSWorkspace/screen notifications
-  App/       AppDelegate, PermissionGate, StatusItem
+  App/       AppDelegate, PermissionGate, StatusItem, LoginItem, BrandMark
 ```
 
 The tree, layout, and geometry logic is pure and unit-tested. AX, Carbon, and AppKit are

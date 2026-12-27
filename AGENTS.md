@@ -11,7 +11,9 @@ make build      # swift build
 make test       # swift test  (unit suite)
 make run        # build + run in foreground (Ctrl-C to stop)
 make check      # validate ~/.config/briarWM/config.yaml  (or CONFIG=path)
-make sign       # self-sign so the Accessibility grant survives rebuilds
+make app        # build .build/briarWM.app (release, icon, signature)
+make cert       # once per Mac: certificate that keeps the Accessibility grant across rebuilds
+make sign       # sign the debug binary with it
 ```
 
 ## Branches, commits & PRs
@@ -53,7 +55,7 @@ Sources/briarWM/
   AX/        AXClient, AXWindow, AXApplication     # Accessibility wrappers + AXObserver
   Core/      WindowManager, WindowRegistry         # the orchestrator
   Lifecycle/ AppWatcher                            # NSWorkspace / screen notifications
-  App/       AppDelegate, PermissionGate, StatusItem
+  App/       AppDelegate, PermissionGate, StatusItem, LoginItem, BrandMark
   Util/      Log
 ```
 
