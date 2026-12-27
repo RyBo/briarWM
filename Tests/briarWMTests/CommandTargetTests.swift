@@ -7,10 +7,16 @@ import Testing
 @Suite struct CommandTargetTests {
     static let display: DisplayID = 999_001
     static let space: SpaceID = 999_001
+    /// These tests make up macOS desktops by hand.
+    private static let config: Config = {
+        var config = Config()
+        config.workspaces = "macos"
+        return config
+    }()
 
     /// One visible desktop holding two tiled windows, plus one visible floating window.
     private func makeManager() -> (wm: WindowManager, tree: BSPTree, tiled: [WinID], float: WinID) {
-        let wm = WindowManager(config: Config())
+        let wm = WindowManager(config: Self.config)
         wm.frontmostPID = { nil }
         wm.activeSpace[Self.display] = Self.space
         let tree = wm.ensureTree(space: Self.space, display: Self.display)
@@ -118,14 +124,14 @@ import Testing
     }
 
     @Test func fallbackSpacesNeverMatchRealOnes() {
-        let wm = WindowManager(config: Config())
+        let wm = WindowManager(config: Self.config)
         wm.frontmostPID = { nil }
         #expect(wm.pseudoSpace(3) != 3)
         #expect(wm.pseudoSpace(3) != wm.pseudoSpace(4))
     }
 
     @Test func leavingAModeNotifiesTheMenuBar() {
-        let wm = WindowManager(config: Config())
+        let wm = WindowManager(config: Self.config)
         wm.frontmostPID = { nil }
         var shown: String? = "resize"
         wm.onModeChanged = { shown = $0 }

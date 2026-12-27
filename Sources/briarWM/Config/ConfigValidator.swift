@@ -11,6 +11,9 @@ enum ConfigValidator {
         if !Keycodes.knownModifierNames.contains(config.modifier.lowercased()) {
             out.append("modifier: unknown name \"\(config.modifier)\" (would silently fall back to alt)")
         }
+        if WorkspaceMode(rawValue: config.workspaces.lowercased()) == nil {
+            out.append("workspaces: \"\(config.workspaces)\" is not \"own\" or \"macos\"")
+        }
         if InsertAt(rawValue: config.layout.insertAt) == nil {
             out.append("layout.insert_at: \"\(config.layout.insertAt)\" is not \"after\" or \"before\"")
         }

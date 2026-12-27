@@ -28,12 +28,13 @@ extension WindowManager {
     func setFocused(_ id: WinID) {
         let changed = focusedID != id
         focusedID = id
-        if focusInFlight?.id == id, let pid = registry.window(for: id)?.pid, frontmostPID() == pid {
-            focusInFlight = nil              // macOS caught up
-        }
         let tree = treeContaining(id)
         tree?.focused = id
         if changed, let display = tree?.display ?? displayForID(id) { lastFocusedDisplay = display }
+        if ownWorkspaces, let home = homeWorkspace(of: id) {
+            ws.lastFocus[home] = id
+            noteCurrentWorkspace()
+        }
         // Focusing another tile on a zoomed desktop ends the zoom. Otherwise the next retile
         // raises the zoomed window again and the keyboard goes to a window nobody can see.
         if let tree, let zoomed = tree.zoomed, zoomed != id {
@@ -60,7 +61,7 @@ extension WindowManager {
         let ax: CGRect
         if registry.isFloating(id) {
             guard let window = registry.window(for: id), !registry.isAway(id),
-                  !window.isFullscreen, floatIsOnActiveSpace(window),
+                  !window.isFullscreen, ownWorkspaces ? isVisibleFloat(id) : floatIsOnActiveSpace(window),
                   let frame = window.frame else { return nil }
             ax = frame
         } else {
@@ -107,7 +108,7 @@ extension WindowManager {
     /// can seed from it before the first push.
     func currentStickyState() -> StickyState {
         StickyState(zoomed: trees.values.contains { isActive($0) && $0.zoomed != nil },
-                    focusedFloating: focusedFloat() != nil,
+                    focusedFloating: focusedFloat().map { !registry.untileable.contains($0) } ?? false,
                     workspaceFloating: trees.values.contains { isActive($0) && $0.workspaceFloat != nil })
     }
 
@@ -185,6 +186,10 @@ extension WindowManager {
     func isVisibleFloat(_ id: WinID) -> Bool {
         guard registry.isFloating(id), !registry.isAway(id),
               let window = registry.window(for: id) else { return false }
+        if ownWorkspaces {
+            guard let home = homeWorkspace(of: id) else { return true }      // on all of them
+            return activeSpace.contains { $0.value == home && !fullscreenDisplays.contains($0.key) }
+        }
         // Hidden only if macOS says so. When its desktop can't be read, assume the user sees it:
         // the other guess would hand its commands to a different window.
         guard spaces.isAvailable, let wid = serverID(of: id),
@@ -195,20 +200,23 @@ extension WindowManager {
     /// The window macOS itself says has focus right now, whether or not briarWM manages it.
     func liveFocusedWindow() -> AXWindow? {
         guard let pid = frontmostPID(), pid != getpid() else { return nil }
-        let app = apps[pid]?.element ?? AXUIElementCreateApplication(pid)
-        guard let element = AXClient.element(app, kAXFocusedWindowAttribute as String) else { return nil }
-        let window = AXWindow(element: element, pid: pid)
-        // A sheet belongs to the window it hangs from.
-        if window.role == (kAXSheetRole as String), let parent = AXClient.element(element, kAXParentAttribute as String) {
-            return AXWindow(element: parent, pid: pid)
-        }
-        return window
+        return AXApplication.focusedWindow(of: apps[pid]?.element ?? AXUIElementCreateApplication(pid))
+            .map { AXWindow(element: $0, pid: pid) }
     }
 
     /// The focused window closed or went out of sight. macOS only looks for another window of
     /// the same app and otherwise leaves the keyboard with nobody, so pass it to the window
     /// that took over the space.
     func handOffFocus(from pid: pid_t, in tree: BSPTree) {
+        if ownWorkspaces, isActive(tree) {
+            ws.quietUntil = now().addingTimeInterval(0.4)
+            // macOS doesn't know about our workspaces and may have picked a hidden window.
+            if let live = liveFocusedWindow(), let id = registry.id(for: live.element),
+               !registry.isAway(id), !isVisible(id) {
+                focusWorkspace(tree.space)
+                return
+            }
+        }
         guard isActive(tree), let heir = tree.focused else { return }
         if apps[pid] != nil {
             guard frontmostPID() == pid else { return }          // the user is already somewhere else
@@ -223,9 +231,10 @@ extension WindowManager {
     /// Leave the keyboard with no window at all, for an empty desktop. Otherwise what the user
     /// types there goes to whatever window they just left.
     func focusNothing(on display: DisplayID) {
+        expectFocus(on: nil)
         focusedID = nil
         lastFocusedDisplay = display
-        focusInFlight = nil
+        noteCurrentWorkspace()
         spaces.focusSelf()
         notifyFocusOverlay(pulse: false)
     }
@@ -233,7 +242,7 @@ extension WindowManager {
     /// Assert OS keyboard focus onto a managed window (and update the cache).
     func focus(windowID id: WinID) {
         guard let window = registry.window(for: id) else { return }
-        focusInFlight = (id, now().addingTimeInterval(0.4))
+        expectFocus(on: id)
         setFocused(id)
         // Bring the target's process frontmost and make its window key. On macOS 14+ this
         // SkyLight path is the only reliable cross-app focus transfer; activate() is only a
@@ -243,4 +252,95 @@ extension WindowManager {
         }
         window.focus()   // AX: mark the window main/focused and raise within its app
     }
+
+    // MARK: - Whose focus change is it?
+
+    private func expectFocus(on id: WinID?) {
+        let last = focusInFlight
+        last?.cancelCheck()
+        overtaken.removeAll { $0.until <= now() }
+        var left = last?.left ?? []
+        left.formUnion([focusedID, last?.id].compactMap { $0 })
+        if let id { left.remove(id) }
+        var tries = 1
+        if let last {
+            if last.id == id { tries = last.tries + 1 } else { overtaken.append((last.id, now().addingTimeInterval(3))) }
+        }
+        focusInFlight = FocusFlight(id: id, until: now().addingTimeInterval(FocusFlight.patience), left: left, tries: tries,
+                                    cancelCheck: after(FocusFlight.patience) { [weak self] in self?.checkArrival() })
+    }
+
+    private func endFlight() {
+        focusInFlight?.cancelCheck()
+        focusInFlight = nil
+    }
+
+    enum FocusChange { case ours, theirs }
+
+    /// macOS says `id` has the keyboard. Who did that, briarWM or the user (or the app)? nil if
+    /// it doesn't matter, because we have since asked for something else.
+    func whoseFocusChange(_ id: WinID) -> FocusChange? {
+        if focusInFlight?.id == id {
+            endFlight()
+            return .ours
+        }
+        let late = overtaken.firstIndex { $0.id == id && $0.until > now() }
+        if let late { overtaken.remove(at: late) }
+        if let flight = focusInFlight, now() < flight.until { return nil }
+        return late == nil ? .theirs : .ours
+    }
+
+    /// briarWM itself came to the front, which it does only in `focusNothing`.
+    func keyboardIsOurs() {
+        if let flight = focusInFlight {
+            if flight.id == nil { endFlight() }
+            return
+        }
+        // Too late: a window has been given the keyboard since.
+        guard let late = overtaken.firstIndex(where: { $0.id == nil && $0.until > now() }) else { return }
+        overtaken.remove(at: late)
+        if let id = focusedID, isVisible(id) { focus(windowID: id) }
+    }
+
+    /// Our focus change should have been carried out by now. A slow app can need longer, and what
+    /// the user types must not end up in a window that is out of sight.
+    private func checkArrival() {
+        guard let flight = focusInFlight else { return }
+        let live = liveFocusedWindow().flatMap { registry.id(for: $0.element) }
+        let nobody = frontmostPID() == getpid()
+        let hidden = ownWorkspaces && live.map { !registry.isAway($0) && !isVisible($0) } ?? false
+        let arrived = flight.id == nil ? nobody : live == flight.id
+        guard !arrived, hidden || nobody, settling == nil, gate.allowsReconcile else { return endFlight() }
+
+        if hidden, let live, !flight.left.contains(live), app(of: live) != flight.id.flatMap(app(of:)) {
+            endFlight()                             // the user went somewhere else meanwhile
+            followFocus(to: live)
+        } else if flight.tries < FocusFlight.maxTries, flight.id.map(isVisible) ?? true {
+            if let id = flight.id { focus(windowID: id) } else { focusNothing(on: focusedDisplay()) }
+        } else {
+            endFlight()
+            if hidden, flight.id != nil { focusNothing(on: focusedDisplay()) }
+        }
+    }
+
+    private func app(of id: WinID) -> pid_t? { registry.window(for: id)?.pid }
+}
+
+/// A focus change briarWM has asked macOS for.
+///
+/// It happens a moment later, and until then macOS names the old window. A quick second change
+/// can even see the first one arrive after it. All of that looks just like the user switching
+/// apps, and following it would take them back to the workspace they just left.
+struct FocusFlight {
+    /// nil: nobody gets the keyboard.
+    let id: WinID?
+    /// Until then our own idea of the focus is better than what macOS says.
+    let until: Date
+    /// Windows that had the keyboard before, or were asked for before this one.
+    var left: Set<WinID>
+    let tries: Int
+    let cancelCheck: () -> Void
+
+    static let patience: TimeInterval = 0.4
+    static let maxTries = 3
 }

@@ -4,6 +4,7 @@ struct ScreenInfo: Equatable {
     let displayID: DisplayID
     let frame: CGRect          // Cocoa coordinates
     let visibleFrame: CGRect   // Cocoa, excludes menu bar + Dock
+    var uuid = ""              // the same monitor after a reconnect, when `displayID` may differ
 }
 
 /// Enumerates displays and converts their geometry into the AX coordinate space
@@ -29,7 +30,9 @@ final class ScreenManager {
     static func connectedScreens() -> [ScreenInfo] {
         NSScreen.screens.map { s in
             let number = (s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
-            return ScreenInfo(displayID: number, frame: s.frame, visibleFrame: s.visibleFrame)
+            let uuid = CGDisplayCreateUUIDFromDisplayID(number)?.takeRetainedValue()
+            return ScreenInfo(displayID: number, frame: s.frame, visibleFrame: s.visibleFrame,
+                              uuid: uuid.flatMap { CFUUIDCreateString(nil, $0) as String? } ?? "display-\(number)")
         }
     }
 
@@ -65,6 +68,9 @@ final class ScreenManager {
         let gap = max(0, min(outerGap, min(area.width, area.height) / 4))
         return area.insetBy(dx: gap, dy: gap)
     }
+
+    var framesAX: [CGRect] { screens.map { frameAX(of: $0) } }
+    func frameAX(of screen: ScreenInfo) -> CGRect { Geometry.cocoaToAX(screen.frame, primaryHeight: primaryHeight) }
 
     /// The display whose AX frame contains the center of `axRect` (falls back to primary).
     func displayForAXRect(_ axRect: CGRect) -> DisplayID? {

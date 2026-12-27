@@ -10,9 +10,30 @@ typealias WindowServerID = UInt32
 struct LayoutSnapshot: Codable {
     var savedAt: Date
     var bootTime: Date              // kern.boottime at save; mismatch on load ⇒ stale
+    /// The login session. Window ids start over with each. Optional like the fields below.
+    var session: UInt32?
     var trees: [TreeSnapshot]
     /// Windows that were floating. Optional so files from before this field still load.
     var floating: [WindowServerID]?
+    /// Only when briarWM runs its own workspaces.
+    var workspaces: WorkspaceSnapshot?
+}
+
+/// Which workspaces existed and on which monitor. Their tiles are in `LayoutSnapshot.trees`.
+struct WorkspaceSnapshot: Codable {
+    struct Place: Codable {
+        var space: SpaceID
+        var monitor: String         // UUID
+        var showing: Bool
+    }
+    struct Float: Codable {
+        var window: WindowServerID
+        var space: SpaceID
+        var frame: CGRect?          // where it goes when its workspace is showing
+    }
+    var places: [Place]
+    var floats: [Float]
+    var current: SpaceID?
 }
 
 struct TreeSnapshot: Codable {
@@ -28,6 +49,13 @@ struct TreeSnapshot: Codable {
 indirect enum NodeSnapshot: Codable {
     case leaf(WindowServerID)
     case split(orientation: Orientation, ratio: Double, first: NodeSnapshot, second: NodeSnapshot)
+
+    var windows: [WindowServerID] {
+        switch self {
+        case .leaf(let id): return [id]
+        case .split(_, _, let a, let b): return a.windows + b.windows
+        }
+    }
 }
 
 /// Bridges the live `BSPNode` tree to its `Codable` mirror. Closure-based so the pure

@@ -77,6 +77,8 @@ extension WindowManager {
         insert(fid, into: target)
         focusedID = fid
         lastFocusedDisplay = target.display
+        ws.lastFocus[target.space] = fid
+        noteCurrentWorkspace()
         retile(tree)
         retile(target)
     }
@@ -141,11 +143,12 @@ extension WindowManager {
     func toggleFloatFocused() {
         switch currentFocus() {
         case .float(let fid):
-            registry.setFloating(fid, false)
-            floatFrames.removeValue(forKey: fid)
+            guard !registry.untileable.contains(fid) else { return }
             let display = displayForID(fid) ?? screens.displayIDs.first ?? 0
             let space = registry.window(for: fid).map { resolveSpace($0, display: display).space }
                 ?? activeSpace[display] ?? pseudoSpace(display)
+            setFloating(fid, false)
+            ws.pinned.remove(fid)
             let tree = ensureTree(space: space, display: display)
             // In workspace-float mode this window becomes the lone tiled one. Toggling the mode
             // off keeps it tiled, so it is no longer one of the windows to bring back.
@@ -155,8 +158,7 @@ extension WindowManager {
             emitHud(.float(on: false))
         case .tile(let fid, let tree):
             detach(fid, from: tree, newFocus: fid)            // keep focus on the window we float
-            registry.setFloating(fid, true)
-            floatFrames[fid] = registry.window(for: fid)?.frame
+            setFloating(fid, true, home: tree.space)
             // Re-floating a window that was manually tiled during workspace-float mode: put
             // it back in the set so toggle-off doesn't leave it stranded as a float.
             tree.workspaceFloat?.floated.insert(fid)
@@ -187,8 +189,7 @@ extension WindowManager {
             pendingRestore.removeValue(forKey: space)
             let ids = tree.enterWorkspaceFloat()
             for id in ids {
-                registry.setFloating(id, true)
-                floatFrames[id] = registry.window(for: id)?.frame
+                setFloating(id, true, home: space)
                 clearSlotBookkeeping(id, newFocus: id)               // keep focus on the float
             }
             Log.logger.info("workspace float ON: floated \(ids.count) window(s) on space \(space)")
@@ -206,10 +207,7 @@ extension WindowManager {
                 if sticky || real != space { continue }             // dragged away → stays a float there
                 returning.append(id)
             }
-            for id in returning + Array(away) {
-                registry.setFloating(id, false)
-                floatFrames.removeValue(forKey: id)
-            }
+            for id in returning + Array(away) { setFloating(id, false) }
             tree.exitWorkspaceFloat(returning: returning, away: away,
                                     insertAt: InsertAt(rawValue: config.layout.insertAt) ?? .after,
                                     autoSplit: autoSplit, ratio: config.layout.defaultRatio)
@@ -247,11 +245,14 @@ extension WindowManager {
         }
     }
 
-    // MARK: - Desktops (Spaces)
+    // MARK: - Workspaces
+    //
+    // briarWM's own ones are in +Workspaces. The rest here is `workspaces: macos`.
 
     /// Switch the focused window's display to its `index`-th user desktop (1-based). The
     /// resulting `activeSpaceDidChange` notification drives reconcile + refocus.
     func switchToDesktop(_ index: Int) {
+        if ownWorkspaces { return switchToWorkspace(index) }
         guard spaces.isAvailable else { return }
         let display = focusedDisplay()
         guard let ds = displayLayoutEntry(for: display),
@@ -262,6 +263,7 @@ extension WindowManager {
     /// Switch to the next (`step` = 1) or previous (`step` = -1) user desktop of the
     /// focused display, wrapping at the ends.
     func switchToDesktopRelative(_ step: Int) {
+        if ownWorkspaces { return switchToWorkspaceRelative(step) }
         guard spaces.isAvailable else { return }
         let display = focusedDisplay()
         guard let ds = displayLayoutEntry(for: display) else { return }
@@ -275,6 +277,7 @@ extension WindowManager {
     /// i3's `workspace back_and_forth`: return to the desktop that was visible before
     /// the last switch on the focused display.
     func switchToDesktopBack() {
+        if ownWorkspaces { return switchToWorkspaceBack() }
         guard spaces.isAvailable else { return }
         let display = focusedDisplay()
         guard let last = lastSpace[display],
@@ -286,6 +289,7 @@ extension WindowManager {
     /// Send the focused window to the `index`-th user desktop (1-based) on its display.
     /// Closes the gap on the source; pre-sizes the destination. Follows only if configured.
     func moveFocusedToDesktop(_ index: Int) {
+        if ownWorkspaces { return moveFocusedToWorkspace(index) }
         guard spaces.isAvailable, let (fid, srcTree) = activeTarget(),
               let element = registry.window(for: fid)?.element,
               let wid = spaces.cgWindowID(for: element) else { return }
@@ -367,6 +371,11 @@ extension WindowManager {
             // Keep the working config — a typo mid-edit must not wipe the live keybindings.
             Log.logger.error("config reload failed: \(error) — keeping the current config")
             onConfigError?("\(error)")
+            return
+        }
+        if (WorkspaceMode(token: config.workspaces) == .own) != ownWorkspaces {
+            Log.logger.info("workspaces setting changed, restarting")
+            restart()
             return
         }
         keymap = Keymap(config: config)

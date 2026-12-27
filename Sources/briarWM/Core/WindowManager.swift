@@ -6,8 +6,9 @@ import ApplicationServices
 /// the main thread, so no locking is needed.
 ///
 /// The implementation is split across extension files by concern — `+Tabs` (native-tab
-/// adoption), `+Focus` (what has focus and who gets it next), `+Commands` (everything the CommandRouter dispatches), `+Spaces` (desktop
-/// reconciliation and display reconfiguration). One class, one shared state block below;
+/// adoption), `+Focus` (what has focus and who gets it next), `+Commands` (everything the
+/// CommandRouter dispatches), `+Spaces` (desktop reconciliation and display reconfiguration),
+/// `+Workspaces` (briarWM's own workspaces). One class, one shared state block below;
 /// members are `internal` rather than `private` where an extension file needs them.
 final class WindowManager: AXEventSink {
     /// Mutated only by `reload()` (in +Commands); everything else reads.
@@ -22,6 +23,9 @@ final class WindowManager: AXEventSink {
     var autoSplit: AutoSplit { AutoSplit(token: config.layout.autoSplit) ?? .longerEdge }
     let screens: ScreenManager
     let spaces: SpacesManager
+    /// Whether briarWM runs its own workspaces or follows macOS desktops. Fixed at launch.
+    let ownWorkspaces: Bool
+    var ws = WorkspaceState()
     let registry = WindowRegistry()
     let hotkeys = HotkeyManager()
     /// The app macOS is sending keystrokes to. Replaced in tests.
@@ -72,7 +76,7 @@ final class WindowManager: AXEventSink {
     /// (`reconcileSpaces`, the poll's snapshot seed) hold one capture around their whole loop
     /// instead. nil (window list unavailable) → tab decisions degrade to frame-only, the old
     /// behavior.
-    var passOnscreen: Set<CGWindowID>?
+    var passOnscreen: [CGWindowID: CGRect]?
     /// The window-server fingerprint from the last poll tick — `pollReconcile()` skips
     /// the full sweep when it hasn't changed.
     var lastPollSnapshot: WindowServerSnapshot?
@@ -109,8 +113,10 @@ final class WindowManager: AXEventSink {
     /// Displays showing a native-fullscreen Space. `activeSpace` keeps the desktop behind it, so
     /// this is what stops that hidden desktop from counting as visible.
     var fullscreenDisplays: Set<DisplayID> = []
-    /// Set while macOS is still carrying out a `focus(windowID:)`. See `currentFocus()`.
-    var focusInFlight: (id: WinID, until: Date)?
+    /// Set until macOS has carried out our last focus change. See `FocusFlight`.
+    var focusInFlight: FocusFlight?
+    /// Focus changes we asked for and then replaced with another. macOS may still get to them.
+    var overtaken: [(id: WinID?, until: Date)] = []
     /// Where each floating window was last seen. A closed window can't be asked any more, and
     /// this is how the next tab of a floating tab group is recognised.
     var floatFrames: [WinID: CGRect] = [:]
@@ -139,6 +145,8 @@ final class WindowManager: AXEventSink {
     /// Deduplicated push of the derived sticky state (zoom / focused float / workspace float)
     /// to the status item, recomputed at the retile funnel so implicit clears are caught.
     var onStickyStateChanged: ((StickyState) -> Void)?
+    /// Pushes the number of the workspace in use to the status item.
+    var onWorkspaceChanged: ((Int?) -> Void)?
     /// The last sticky state pushed — so `refreshStickyState` only fires on a real change.
     var lastStickyState: StickyState?
 
@@ -146,6 +154,7 @@ final class WindowManager: AXEventSink {
         self.config = config
         self.screens = screens
         self.spaces = spaces
+        self.ownWorkspaces = WorkspaceMode(token: config.workspaces) == .own
         self.baseGaps = config.gaps
         self.keymap = Keymap(config: config)
     }
@@ -181,6 +190,15 @@ final class WindowManager: AXEventSink {
         pids.forEach { addApp(pid: $0) }
         restoreLayout()
         retileAll()
+        if ownWorkspaces {
+            var dirty: Set<SpaceID> = []
+            sendAwayUnseen(dirty: &dirty)
+            retile(dirty: dirty)
+            dropEmptyWorkspaces()
+            noteCurrentWorkspace()
+            ws.quietUntil = now().addingTimeInterval(0.4)       // stay here even if it was hidden just now
+        }
+        if let pid = frontmostPID() { refreshFocus(pid: pid) }
     }
 
     /// How long the monitors have to stay quiet before briarWM reacts, and the longest it waits
@@ -217,6 +235,7 @@ final class WindowManager: AXEventSink {
         refusals.removeAll()                           // a different screen may well fit
         refreshActiveSpaces()
         parkLostDisplays()
+        if ownWorkspaces { returnFloats() }
         reconcileSpaces()
         retileAll()
         notifyFocusOverlay(pulse: false)               // land the overlay on the right screen
@@ -251,6 +270,7 @@ final class WindowManager: AXEventSink {
         _ = after(Double(attempt)) { [weak self] in
             guard let self, self.apps[app.pid] === app else { return }      // quit meanwhile
             if !app.start() { self.retryStart(app, attempt: attempt + 1) }
+            guard self.settling == nil, self.gate.allowsReconcile else { return }     // `settle()` looks at every app
             var dirty: Set<SpaceID> = []
             self.reconcileApp(pid: app.pid, dirty: &dirty)
             self.retile(dirty: dirty)
@@ -263,7 +283,7 @@ final class WindowManager: AXEventSink {
         apps.removeValue(forKey: pid)
         // Everything it had, wherever it is: tiled, floating, minimized, or on a parked desktop.
         let lost = registry.allIDs.filter { registry.window(for: $0)?.pid == pid }
-        let heirs = focusedID.flatMap { lost.contains($0) ? treeHolding($0) : nil }
+        let heirs = focusedID.flatMap { lost.contains($0) ? desk(of: $0) : nil }
         var changed: Set<SpaceID> = []
         for id in lost {
             if let tree = forget(id) { changed.insert(tree.space) }
@@ -276,7 +296,7 @@ final class WindowManager: AXEventSink {
     func appHidden(pid: pid_t) {
         guard config.layout.reflowOnMinimize else { return }
         let ids = registry.allIDs.filter { registry.window(for: $0)?.pid == pid && !registry.isAway($0) }
-        let heirs = focusedID.flatMap { ids.contains($0) ? treeHolding($0) : nil }
+        let heirs = focusedID.flatMap { ids.contains($0) ? desk(of: $0) : nil }
         var dirty: Set<SpaceID> = []
         for id in ids { if let tree = sendAway(id, .hiddenApp) { dirty.insert(tree.space) } }
         retile(dirty: dirty)
@@ -297,16 +317,25 @@ final class WindowManager: AXEventSink {
     func considerWindow(_ element: AXUIElement, pid: pid_t, retile doRetile: Bool, focus: Bool = false) {
         guard registry.id(for: element) == nil else { return }
         let window = AXWindow(element: element, pid: pid)
-        guard isTileable(window) else { return }
+        let tileable = isTileable(window)
+        guard tileable || isDialog(window) else { return }
         let id = registry.register(window)
+        if !tileable { registry.setUntileable(id) }
 
-        if shouldFloat(window, pid: pid) {
-            registry.setFloating(id, true)
-            floatFrames[id] = window.frame
+        if !tileable || shouldFloat(window, pid: pid) {
+            let wid = ownWorkspaces ? serverID(of: id) : nil
+            setFloating(id, true, home: wid.flatMap { ws.savedHome.removeValue(forKey: $0) })
+            // After a crash it is still where it was hidden.
+            if let saved = wid.flatMap({ ws.savedFrames.removeValue(forKey: $0) }),
+               floatFrames[id].map({ Geometry.isOutOfSight($0, monitors: screens.framesAX) }) ?? true { floatFrames[id] = saved }
             Log.logger.debug("float \(id) \(window.title ?? "?")")
-            return
+            if ownWorkspaces, isVisible(id) { placeFloat(id) }      // the app may have opened it out of sight
+        } else {
+            insertManaged(id: id, window: window, retile: false, focus: focus)
         }
-        insertManaged(id: id, window: window, retile: doRetile, focus: focus)
+        // At startup, an app can have been hidden with Cmd+H. Its tiles wait like any others.
+        if config.layout.reflowOnMinimize, apps[pid]?.isHidden == true { sendAway(id, .hiddenApp) }
+        if doRetile, let tree = treeHolding(id) { retile(tree) }
     }
 
     /// Insert an already-registered, non-floating window into its current Space's tree and
@@ -316,13 +345,15 @@ final class WindowManager: AXEventSink {
         let display = displayForWindow(window)
         let (space, sticky) = resolveSpace(window, display: display)
         if sticky {   // spans every desktop — can't live in a single tree.
-            registry.setFloating(id, true)
+            ws.pinned.insert(id)
+            setFloating(id, true)
             Log.logger.debug("float (sticky) \(id) \(window.title ?? "?")")
             return
         }
-        let tree = ensureTree(space: space, display: display)
+        let tree = trees[space] ?? (ownWorkspaces ? openWorkspace(space, on: display) : ensureTree(space: space, display: display))
         // Back on a different desktop than the one that kept its place.
         for other in allTrees where other !== tree { other.remove(id) }
+        let focus = focus && (isActive(tree) || !ownWorkspaces)
         if adoptIntoWorkspaceFloat(id, tree: tree) {   // desktop is in workspace-float mode
             if focus { focusedID = id }
             return
@@ -347,7 +378,8 @@ final class WindowManager: AXEventSink {
     @discardableResult
     func adoptIntoWorkspaceFloat(_ id: WinID, tree: BSPTree) -> Bool {
         guard tree.workspaceFloat != nil else { return false }
-        registry.setFloating(id, true)
+        setFloating(id, true, home: tree.space)
+        if ownWorkspaces, isVisible(id) { placeFloat(id) }
         tree.workspaceFloat?.floated.insert(id)
         return true
     }
@@ -356,6 +388,15 @@ final class WindowManager: AXEventSink {
         guard window.subrole == (kAXStandardWindowSubrole as String) else { return false }
         if window.isMinimized || window.isFullscreen { return false }
         return window.isResizable
+    }
+
+    /// A window that can't be tiled but belongs to what you are doing: a dialog, a calculator.
+    /// macOS desktops look after these. briarWM's own workspaces have to hide and show them too.
+    /// Panels and picture-in-picture are neither, and stay on screen.
+    func isDialog(_ window: AXWindow) -> Bool {
+        guard ownWorkspaces, let kind = window.subrole,
+              kind == (kAXStandardWindowSubrole as String) || kind == (kAXDialogSubrole as String) else { return false }
+        return !window.isMinimized && !window.isFullscreen
     }
 
     private func shouldFloat(_ window: AXWindow, pid: pid_t) -> Bool {
@@ -393,6 +434,9 @@ final class WindowManager: AXEventSink {
     var allTrees: [BSPTree] { Array(trees.values) + parkedTrees }
     /// The tree with a leaf for `id`, even if the window is away.
     func treeHolding(_ id: WinID) -> BSPTree? { allTrees.first { $0.holds(id) } }
+    /// The tree whose windows are the neighbours of `id`: its own, or for a float that of its
+    /// workspace. With macOS desktops nothing records where a float belongs.
+    private func desk(of id: WinID) -> BSPTree? { treeHolding(id) ?? ws.floatHome[id].flatMap { trees[$0] } }
 
     /// Remove every trace of a managed window: its leaf (in `tree`, or wherever it lives,
     /// parked trees included), registry entry, desired frame, and any parked tree the removal
@@ -406,6 +450,8 @@ final class WindowManager: AXEventSink {
         clearSlotBookkeeping(id, newFocus: newFocus ?? tree?.focused)
         registry.unregister(id)
         floatFrames.removeValue(forKey: id)
+        ws.floatHome.removeValue(forKey: id)
+        ws.pinned.remove(id)
         pruneEmptyParkedTrees()
         return tree
     }
@@ -421,6 +467,7 @@ final class WindowManager: AXEventSink {
     func clearSlotBookkeeping(_ id: WinID, newFocus: WinID?) {
         desiredFrames.removeValue(forKey: id)
         refusals.removeValue(forKey: id)
+        ws.hidden.removeValue(forKey: id)
         stickyOnce.remove(id)
         if focusedID == id { focusedID = newFocus }
     }
@@ -439,11 +486,15 @@ final class WindowManager: AXEventSink {
 
     /// An away window is visible again: put it back where it was.
     func bringBack(_ id: WinID, focus: Bool, dirty: inout Set<SpaceID>) {
-        registry.setAway(id, nil)
+        // There can be more than one reason, such as an app hidden on a desktop that isn't showing.
+        let another = reasonAway(id)
+        registry.setAway(id, another)
+        if another != nil { return }
         guard let window = registry.window(for: id) else { return }
         Log.logger.debug("back \(id)")
         if registry.isFloating(id) {
-            if focus { focusedID = id }
+            if ownWorkspaces, isVisible(id) { placeFloat(id) }
+            if focus, isVisible(id) { focusedID = id }
             return
         }
         insertManaged(id: id, window: window, retile: false, focus: focus)
@@ -536,6 +587,7 @@ final class WindowManager: AXEventSink {
     /// Retile just the Spaces a change dirtied. Skips any that have no tree.
     func retile(dirty: Set<SpaceID>) {
         for s in dirty { if let t = trees[s] { retile(t) } }
+        syncVisibility()                     // a window may have joined a workspace that isn't showing
     }
 
     /// Retile the given Spaces plus every visible one — the visible pass applies frames
@@ -572,23 +624,24 @@ final class WindowManager: AXEventSink {
     /// Move live windows to `frames`, leaving alone the ones already there and the ones that
     /// have shown they won't go.
     private func apply(_ frames: [WinID: CGRect]) {
-        for (id, target) in frames {
-            guard let window = registry.window(for: id) else { continue }
-            let current = currentFrame(id)
-            if let current {
-                if rectsApproxEqual(current, target) {
-                    refusals.removeValue(forKey: id)
-                    continue
-                }
-                if let last = refusals[id], last.asked == target {
-                    if last.got == current { continue }
-                    refusals[id] = (target, current)
-                } else {
-                    refusals[id] = (target, nil)
-                }
+        for (id, target) in frames { place(id, at: target, from: currentFrame(id)) }
+    }
+
+    func place(_ id: WinID, at target: CGRect, from current: CGRect?) {
+        guard let window = registry.window(for: id) else { return }
+        if let current {
+            if rectsApproxEqual(current, target) {
+                refusals.removeValue(forKey: id)
+                return
             }
-            Tiler.move(window, from: current, to: target)
+            if let last = refusals[id], last.asked == target {
+                if last.got == current { return }
+                refusals[id] = (target, current)
+            } else {
+                refusals[id] = (target, nil)
+            }
         }
+        Tiler.move(window, from: current, to: target)
     }
 
     // MARK: - AXEventSink
@@ -627,9 +680,11 @@ final class WindowManager: AXEventSink {
               let anchor, isActive(anchor),
               let src = treeContaining(id), src !== anchor,
               // Only user-driven creation relocates — a background app's window stays put.
-              frontmostPID() == pid else { return }
+              frontmostPID() == pid,
+              // On a macOS desktop that floats, windows stay where macOS opened them.
+              ownWorkspaces || anchor.workspaceFloat == nil else { return }
         detach(id, from: src)
-        insert(id, into: anchor)
+        if !adoptIntoWorkspaceFloat(id, tree: anchor) { insert(id, into: anchor) }
         retile(src)
         retile(anchor)
         Log.logger.debug("relocate new window \(id) to focused workspace (display \(anchor.display) space \(anchor.space))")
@@ -640,7 +695,7 @@ final class WindowManager: AXEventSink {
         let wasFocused = focusedID == id
         // A native tab close where a sibling is promoted to front: keep the tile (or the
         // float), show the sibling (rebind) instead of collapsing the layout.
-        if treeContaining(id).map(isActive) ?? registry.isFloating(id),
+        if ws.hidden[id] != nil || (treeContaining(id).map(isActive) ?? registry.isFloating(id)),
            let promoted = promotedTabSibling(forClosing: id, pid: pid) {
             registry.rebind(id, to: promoted, pid: pid)
             apps[pid]?.observe(window: promoted)
@@ -649,10 +704,9 @@ final class WindowManager: AXEventSink {
             if let tree = treeContaining(id) { retile(tree) }
             return
         }
-        if let tree = forget(id) {                     // could be parked (its monitor is asleep)
-            retile(tree)                               // no-op for a parked tree (display gone)
-            if wasFocused { handOffFocus(from: pid, in: tree) }
-        }
+        let heirs = desk(of: id)
+        if let tree = forget(id) { retile(tree) }      // no-op if parked (its monitor is asleep)
+        if wasFocused, let heirs { handOffFocus(from: pid, in: heirs) }
         notifyFocusOverlay(pulse: false)               // hide/reposition after focus fell away
     }
 
@@ -661,24 +715,27 @@ final class WindowManager: AXEventSink {
         guard let id = registry.id(for: element), !registry.isAway(id) else { return }
         guard config.layout.reflowOnMinimize || registry.isFloating(id) else { return }
         let wasFocused = focusedID == id
-        if let tree = sendAway(id, .minimized) {
-            retile(tree)
-            if wasFocused { handOffFocus(from: pid, in: tree) }
-        }
+        let heirs = desk(of: id)
+        if let tree = sendAway(id, .minimized) { retile(tree) }
+        if wasFocused, let heirs { handOffFocus(from: pid, in: heirs) }
         notifyFocusOverlay(pulse: false)   // retile's notify doesn't fire if the tree isn't active
     }
 
     /// A window was un-minimized: give it back its place. A window we never managed (created
     /// minimized) hits the `id == nil` branch and is adopted fresh.
     func windowDeminimized(_ element: AXUIElement, pid: pid_t) {
-        guard let id = registry.id(for: element) else {
+        if let id = registry.id(for: element) {
+            guard registry.isAway(id) else { return }
+            var dirty: Set<SpaceID> = []
+            bringBack(id, focus: true, dirty: &dirty)
+            retile(dirty: dirty)
+        } else {
             considerWindow(element, pid: pid, retile: true, focus: true)
-            return
         }
-        guard registry.isAway(id) else { return }
-        var dirty: Set<SpaceID> = []
-        bringBack(id, focus: true, dirty: &dirty)
-        retile(dirty: dirty)
+        // If its workspace isn't showing, the user just asked for it.
+        if ownWorkspaces, let id = registry.id(for: element), !isVisible(id), let home = homeWorkspace(of: id) {
+            showWorkspace(home, focusing: id)
+        }
     }
 
     func focusChanged(pid: pid_t) { appActivated(pid: pid) }
@@ -687,6 +744,7 @@ final class WindowManager: AXEventSink {
     /// unnoticed. The poll looks after the others, and asking every app here made each Cmd+Tab
     /// as expensive as a full pass.
     func appCameToFront(pid: pid_t, isRegular: Bool) {
+        if pid == getpid() { return keyboardIsOurs() }
         // A menu-bar app that opened a real window was not worth tracking when it launched.
         if apps[pid] == nil, isRegular { addApp(pid: pid) }
         if config.layout.spacePollInterval > 0 { reconcile(app: pid) } else { reconcileSpaces() }
@@ -710,10 +768,9 @@ final class WindowManager: AXEventSink {
             return
         }
         if let id = registry.id(for: focused) {
-            // While our own focus change is landing, the old window can still report in.
-            if let flight = focusInFlight, flight.id != id, now() < flight.until { return }
-            // On another desktop: macOS is about to switch to it, and that repairs the focus.
-            if isVisible(id) { setFocused(id) }
+            guard let whose = whoseFocusChange(id) else { return }
+            // On another macOS desktop: macOS is about to switch to it, and that repairs the focus.
+            if isVisible(id) { setFocused(id) } else if ownWorkspaces { followFocus(to: id, late: whose == .ours) }
             return
         }
         guard manageTabs else { return }
@@ -726,7 +783,9 @@ final class WindowManager: AXEventSink {
         var dirty: Set<SpaceID> = []
         reconcileApp(pid: pid, dirty: &dirty)
         relocateFreshWindow(focused, pid: pid, bornBefore: before, anchor: anchor)
-        if let id = registry.id(for: focused) { setFocused(id) }    // now == the rebound leaf
+        if let id = registry.id(for: focused) {                     // now == the rebound leaf
+            if isVisible(id) || !ownWorkspaces { setFocused(id) } else { followFocus(to: id) }
+        }
         retile(dirty: dirty)
     }
 
@@ -744,10 +803,14 @@ final class WindowManager: AXEventSink {
 
     func windowMovedOrResized(_ element: AXUIElement, pid: pid_t) {
         guard let id = registry.id(for: element), settling == nil else { return }
+        if ws.hidden[id] != nil {                       // it came out by itself, put it back
+            conceal(id)
+            return
+        }
         // A floating window carries its focus border along as it's dragged/resized — it has no
         // tiled slot to snap back to, so just reposition the overlay when it's the focused one.
         if registry.isFloating(id) {
-            floatFrames[id] = registry.window(for: id)?.frame
+            noteFloat(id)
             if id == focusedID { notifyFocusOverlay(pulse: false) }
             return
         }

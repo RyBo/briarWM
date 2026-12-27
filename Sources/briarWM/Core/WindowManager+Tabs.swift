@@ -67,13 +67,13 @@ extension WindowManager {
         // Self-populate the on-screen set when no batch pass holds one, so every caller —
         // present or future — gets tab disambiguation without its own capture.
         let ownsOnscreen = passOnscreen == nil
-        if ownsOnscreen { passOnscreen = spaces.onscreenWindows().map { Set($0.windows.keys) } }
+        if ownsOnscreen { passOnscreen = spaces.onscreenWindows()?.windows }
         defer { if ownsOnscreen { passOnscreen = nil } }
         let focused = manageTabs ? app.focusedWindow() : nil
         var used: Set<WinID> = []
         for element in app.windows() where registry.id(for: element) == nil {
             let window = AXWindow(element: element, pid: pid)
-            guard isTileable(window) else { continue }
+            guard isTileable(window) || isDialog(window) else { continue }
             let decision = manageTabs ? classify(element, pid: pid, window: window, focused: focused, used: used) : .adopt
             switch decision {
             case .ignore:
@@ -149,8 +149,13 @@ extension WindowManager {
                           focused: AXUIElement?, used: Set<WinID>) -> AdoptDecision {
         let leaf = frameMatchLeaf(pid: pid, frame: window.frame)
         let isFront = focused.map { CFEqual($0, element) } ?? false
+        // A tab behind the front one of a hidden window: its frame need not have followed.
+        if ownWorkspaces, leaf == nil, !isFront, let shown = passOnscreen,
+           let wid = spaces.cgWindowID(for: element), shown[wid] == nil, apps[pid]?.isHidden != true { return .ignore }
         let claimed = leaf.map { used.contains($0) } ?? false
-        let independent = leaf.map { onscreen(element) && onscreen($0) } ?? false
+        // Some apps open a new window right where their last one is, which can be out of sight.
+        // While that one is still there it isn't the tab this one replaced.
+        let independent = leaf.map { onscreen($0) && (onscreen(element) || isFront && ws.hidden[$0] != nil) } ?? false
         return tabDecision(frameMatch: leaf, isFront: isFront, leafAlreadyUsed: claimed,
                            bothOnscreen: independent)
     }
@@ -159,12 +164,12 @@ extension WindowManager {
     /// window-server id → false, i.e. fall back to the frame-only tab heuristic.
     private func onscreen(_ element: AXUIElement) -> Bool {
         guard let onscreen = passOnscreen, let wid = spaces.cgWindowID(for: element) else { return false }
-        return onscreen.contains(wid)
+        return onscreen[wid] != nil
     }
 
     private func onscreen(_ id: WinID) -> Bool {
         guard let onscreen = passOnscreen, let wid = serverID(of: id) else { return false }
-        return onscreen.contains(wid)
+        return onscreen[wid] != nil
     }
 
     /// The managed same-app window the given one is stacked on (a native tab joins its group at
@@ -177,6 +182,7 @@ extension WindowManager {
             guard let w = registry.window(for: id), w.pid == pid, !w.isMinimized else { continue }
             leaves.append((id, currentFrame(id) ?? desiredFrames[id] ?? floatFrames[id]))
         }
+        for (id, frame) in ws.hidden where registry.window(for: id)?.pid == pid { leaves.append((id, frame)) }
         return nearestStackedLeaf(frame, among: leaves, tolerance: Self.tabStackTolerance)
     }
 
@@ -193,9 +199,12 @@ extension WindowManager {
         // signal can't distinguish. When the signal was available, `classify` adopted independent
         // windows into distinct leaves so they no longer share the vacated frame; in degraded mode
         // this behaves exactly as before the gate existed.
-        guard manageTabs, let app = apps[pid], let vacated = desiredFrames[id] ?? floatFrames[id],
+        guard manageTabs, let app = apps[pid], let vacated = ws.hidden[id] ?? desiredFrames[id] ?? floatFrames[id],
               let focused = app.focusedWindow(), registry.id(for: focused) == nil,
               isTab(AXWindow(element: focused, pid: pid), of: vacated) else { return nil }
+        // Tiles of the same size on another macOS desktop look just like it.
+        if let wid = spaces.cgWindowID(for: focused), case let on = spaces.spaceIDs(for: wid), !on.isEmpty,
+           !spaces.displayLayout().contains(where: { on.contains($0.currentSpace) }) { return nil }
         return focused
     }
 

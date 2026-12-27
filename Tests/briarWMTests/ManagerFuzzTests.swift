@@ -22,9 +22,15 @@ import Testing
             let homes = wm.allTrees.filter { $0.contains(id) }.count
             let expected = wm.registry.isFloating(id) || wm.registry.isAway(id) ? 0 : 1
             if homes != expected { out.append("\(id) is in \(homes) trees, expected \(expected)") }
-            let outOfSight = w.minimized || w.app.hidden || w.fullscreen
+            // Hidden windows can wait on another monitor, whose desktops don't matter then.
+            let home = wm.homeWorkspace(of: id).flatMap { wm.trees[$0]?.display }
+            let parked = wm.ws.hidden[id] != nil && mac.monitors.contains { $0.id != home && $0.spaces.contains { $0.id == w.space } }
+            let elsewhere = wm.ownWorkspaces && !parked && !mac.monitors.contains { $0.desktop == w.space }
+            let outOfSight = w.minimized || w.app.hidden || w.fullscreen || elsewhere
             if outOfSight != wm.registry.isAway(id) { out.append("\(id) away=\(!outOfSight) but it is \(outOfSight ? "out of" : "in") sight") }
         }
+
+        if wm.ownWorkspaces { out += workspaceProblems(mac, wm) }
 
         for (i, m) in mac.monitors.enumerated() {
             guard let space = wm.activeSpace[m.id], let tree = wm.trees[space], wm.isActive(tree) else { continue }
@@ -35,7 +41,9 @@ import Testing
                 guard let want = wm.desiredFrames[id] else { out.append("\(id) has no computed frame"); continue }
                 // Windows a hair off are left alone on purpose, so compare with the same slack.
                 // A window with a minimum size takes up more room than its tile.
-                let real = CGRect(origin: want.origin, size: CGSize(width: max(want.width, w.minSize.width),
+                // Its title bar can't go below the bottom edge either.
+                let lowest = mac.lowestTitleBar(i)
+                let real = CGRect(origin: CGPoint(x: want.minX, y: min(want.minY, lowest)), size: CGSize(width: max(want.width, w.minSize.width),
                                                                     height: max(want.height, w.minSize.height)))
                 if !rectsApproxEqual(w.frame, real) { out.append("\(id) is at \(w.frame), should be \(want)") }
                 frames[id] = want
@@ -58,35 +66,109 @@ import Testing
         return out
     }
 
-    @Test(arguments: Fuzz.shards)
-    func theScreenAlwaysMakesSense(shard: Int) {
-        for seed in Fuzz.seeds(shard).prefix(max(4, Fuzz.seedsPerShard / 4)) {
+    /// What has to hold for briarWM's own workspaces.
+    static func workspaceProblems(_ mac: FakeMac, _ wm: WindowManager) -> [String] {
+        var out: [String] = []
+        for m in mac.monitors {
+            guard let space = wm.activeSpace[m.id], let tree = wm.trees[space] else { out.append("\(m.uuid) shows no workspace"); continue }
+            if tree.display != m.id { out.append("\(m.uuid) shows a workspace of another monitor") }
+        }
+        if Set(wm.activeSpace.values).count != mac.monitors.count { out.append("monitors share a workspace") }
+        for w in mac.windows where mac.isOnScreen(w) && !w.fullscreen {
+            guard let id = wm.registry.id(for: w.element) else { continue }
+            guard let home = wm.homeWorkspace(of: id) else { out.append("\(id) belongs to no workspace"); continue }
+            let monitor = wm.activeSpace.first { $0.value == home }?.key
+            let covered = mac.monitors.contains { $0.id == monitor && $0.current != $0.desktop }
+            let showing = monitor != nil && !covered
+            if wm.registry.isFloating(id) {
+                if wm.ws.floatHome[id] == nil { out.append("floating \(id) has no workspace of its own") }
+                if showing, wm.screens.displayForAXRect(w.frame) != monitor { out.append("\(id) floats on another monitor than its workspace") }
+            }
+            if showing != mac.isSeen(w) { out.append("\(id) is \(showing ? "hidden" : "visible") at \(w.frame), its workspace is\(showing ? "" : "n't") showing") }
+        }
+        if let key = mac.keyWindow, mac.isOnScreen(key), !mac.isSeen(key) { out.append("typing goes to window \(key.id), which is hidden") }
+        return out
+    }
+
+    @Test(arguments: Fuzz.shards, [WorkspaceMode.own, .macos])
+    func theScreenAlwaysMakesSense(shard: Int, mode: WorkspaceMode) {
+        for seed in Fuzz.only.map({ shard == 0 ? [$0] : [] }) ?? Array(Fuzz.seeds(shard).prefix(max(4, Fuzz.seedsPerShard / 4))) {
             var rng = SeededRNG(seed: seed)
             let monitors = Int.random(in: 1...3, using: &rng)
-            FakeMac.run(monitors: monitors) { mac, wm in
+            FakeMac.run(monitors: monitors, only: mode) { mac, first in
+                var wm = first
                 var log: [String] = []
                 var unplugged: [FakeMac.Monitor] = []
+                // On half of them macOS takes a moment to carry out a focus change, and the next
+                // key can come before that.
+                var delays = SeededRNG(seed: seed &* 31)
+                let slow = seed % 2 == 0
+                if slow { mac.focusDelay = { Double.random(in: 0...0.3, using: &delays) } }
                 for _ in 0..<60 {
-                    if rng.chance(0.06), !mac.windows.contains(where: \.fullscreen) {
+                    if rng.chance(0.02) {
+                        let crashed = rng.chance(0.5)
+                        wm = mac.restart(wm, crashed: crashed)
+                        log.append(crashed ? "crash and start again" : "restart")
+                    } else if rng.chance(0.06), !mac.windows.contains(where: \.fullscreen) {
                         log.append(Self.replug(mac, wm, &unplugged, &rng))
                     } else {
                         log.append(Self.step(mac, wm, &rng))
                     }
                     mac.pump(wm)
+                    if slow {
+                        if rng.chance(0.5) {
+                            mac.advance(Double.random(in: 0...0.3, using: &rng), wm)
+                            continue
+                        }
+                        mac.advance(3, wm)
+                        let shown = wm.activeSpace
+                        mac.advance(1, wm)
+                        if wm.activeSpace != shown {
+                            Issue.record("seed \(seed): workspaces keep changing by themselves\n\(log.joined(separator: "\n"))")
+                            return
+                        }
+                    } else {
+                        mac.advance(0.5, wm)
+                    }
+                    if Fuzz.only != nil {
+                        print("# \(mode) \(log.last!)")
+                        print(Self.describe(mac, wm).map { "# \(mode)     \($0)" }.joined(separator: "\n"))
+                    }
                     let found = Self.problems(mac, wm)
                     if !found.isEmpty {
                         Issue.record("seed \(seed): \(found.joined(separator: "; "))\n\(log.joined(separator: "\n"))")
                         return
                     }
                 }
-                // With nothing going on, another pass must leave every window alone.
-                wm.reconcileSpaces()
-                mac.pump(wm)
+                mac.advance(3, wm)
+                // With nothing going on, another pass must leave every window alone. Two first,
+                // because a window that refuses its size is asked twice.
+                for _ in 0..<2 {
+                    wm.reconcileSpaces()
+                    mac.pump(wm)
+                }
                 let writes = mac.frameWrites
                 wm.reconcileSpaces()
                 mac.pump(wm)
                 #expect(mac.frameWrites == writes, "seed \(seed): an idle reconcile moved windows")
+                guard wm.ownWorkspaces else { return }
+                wm.showAllWindows()
+                let lost = mac.windows.filter { mac.isOnScreen($0) && !mac.isSeen($0) }
+                #expect(lost.isEmpty, "seed \(seed): quitting left \(lost.count) windows hidden\n\(Self.describe(mac, wm).joined(separator: "\n"))")
             }
+        }
+    }
+
+    /// Everything worth knowing when replaying a seed.
+    static func describe(_ mac: FakeMac, _ wm: WindowManager) -> [String] {
+        func name(_ w: FakeMac.Window?) -> String { w.map { wm.registry.id(for: $0.element)?.description ?? "window \($0.id)" } ?? "nobody" }
+        func short(_ space: SpaceID?) -> String { space.map { "\(WindowManager.workspaceNumber($0).map(UInt64.init) ?? $0)" } ?? "none" }
+        let monitors = mac.monitors.map { "\($0.id): \(short(wm.activeSpace[$0.id]))\($0.current == $0.desktop ? "" : " covered")" }
+        return ["keys to \(name(mac.keyWindow)), cached \(wm.focusedID?.description ?? "none"), \(monitors)"] + mac.windows.map { w in
+            let id = wm.registry.id(for: w.element)
+            return "  \(name(w)) app \(w.app.pid) in \(short(id.flatMap(wm.homeWorkspace(of:)))) on \(w.space) \(w.frame)"
+                + (id.map { "\(wm.registry.isFloating($0) ? " floating" : "") \(wm.registry.away[$0].map { "\($0)" } ?? "")" } ?? " unmanaged")
+                + (mac.isSeen(w) ? "" : " not seen")
         }
     }
 
@@ -112,10 +194,35 @@ import Testing
     }
 
     static func step(_ mac: FakeMac, _ wm: WindowManager, _ rng: inout SeededRNG) -> String {
-        let visible = mac.windows.filter { mac.isOnScreen($0) && !$0.fullscreen }
+        let visible = mac.windows.filter { mac.isSeen($0) && !$0.fullscreen }
         let some = visible.randomElement(using: &rng)
         let dir = [Direction.left, .right, .up, .down].randomElement(using: &rng)!
         func name(_ w: FakeMac.Window) -> String { wm.registry.id(for: w.element)?.description ?? "window \(w.id)" }
+
+        if wm.ownWorkspaces, rng.chance(0.3) {
+            let n = Int.random(in: 1...5, using: &rng)
+            switch Int.random(in: 0..<12, using: &rng) {
+            case 0...3:
+                wm.switchToDesktop(n)
+                return "workspace \(n)"
+            case 4...6:
+                wm.moveFocusedToDesktop(n)
+                return "move workspace \(n)"
+            case 7:
+                wm.switchToDesktopRelative(n > 2 ? 1 : -1)
+                return "workspace \(n > 2 ? "next" : "prev")"
+            case 8:
+                wm.switchToDesktopBack()
+                return "workspace back_and_forth"
+            case 9:
+                wm.moveWorkspaceToMonitor(dir)
+                return "move workspace to monitor \(dir)"
+            default:
+                guard let w = mac.windows.filter({ mac.isOnScreen($0) && !mac.isSeen($0) }).randomElement(using: &rng) else { return "-" }
+                mac.click(w, wm)
+                return "Cmd+Tab to \(name(w))"
+            }
+        }
 
         switch Int.random(in: 0..<30, using: &rng) {
         case 0...4 where mac.windows.count < 10:

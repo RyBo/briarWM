@@ -10,6 +10,7 @@ enum HudEvent: Equatable {
     case workspaceFloat(on: Bool)
     case focusMode(floating: Bool)      // whether focus landed on a floating window
     case bindingMode(String)            // enter only; exit emits no bezel
+    case emptyWorkspace(Int)            // nothing there to show that the switch happened
 
     var title: String {
         switch self {
@@ -20,6 +21,7 @@ enum HudEvent: Equatable {
         case .workspaceFloat(let on):  return on ? "Desktop: Floating" : "Desktop: Tiled"
         case .focusMode(let floating): return floating ? "Focus: Floating" : "Focus: Tiled"
         case .bindingMode(let name):   return "\(name.capitalized) mode"
+        case .emptyWorkspace(let n):   return "Workspace \(n)"
         }
     }
 
@@ -38,6 +40,8 @@ enum HudEvent: Equatable {
             return floating ? "macwindow.on.rectangle" : "rectangle.grid.2x2"
         case .bindingMode:
             return "keyboard"
+        case .emptyWorkspace:
+            return "macwindow"
         }
     }
 }
