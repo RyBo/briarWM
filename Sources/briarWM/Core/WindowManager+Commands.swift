@@ -19,13 +19,19 @@ extension WindowManager {
     // MARK: - Focus / move / resize
 
     func focusDirection(_ dir: Direction) {
-        guard let (fid, tree) = activeTarget() else { return }
-        var frames: [WinID: CGRect] = [:]
-        for (t, id) in visibleTiledWindows()
-        where config.layout.focusWrapsMonitors || t.display == tree.display {
-            if let f = desiredFrames[id] { frames[id] = f }
+        // A focused float has no tile, so start from where it sits on screen.
+        let source: WinID, sourceFrame: CGRect?, tree: BSPTree
+        if let float = focusedFloat() {
+            guard let display = displayForID(float),
+                  let floatTree = trees.values.first(where: { $0.display == display && isActive($0) }) else { return }
+            (source, sourceFrame, tree) = (float, registry.window(for: float)?.frame, floatTree)
+        } else {
+            guard let (fid, focusedTree) = activeTarget() else { return }
+            (source, sourceFrame, tree) = (fid, nil, focusedTree)
         }
-        if let target = tree.adjacent(to: fid, direction: dir, frames: frames) {
+        var frames = visibleFrames(on: config.layout.focusWrapsMonitors ? nil : tree.display)
+        if let sourceFrame { frames[source] = sourceFrame }
+        if let target = tree.adjacent(to: source, direction: dir, frames: frames) {
             focus(windowID: target)
         }
     }
@@ -101,7 +107,11 @@ extension WindowManager {
 
     func toggleFullscreen() {
         guard let (fid, tree) = activeTarget() else { return }
+        // Only one window is zoomed at a time, so zooming on a second monitor ends the first.
+        // Retile that one too or it stays full-size.
+        let previous = zoomedID.flatMap { treeContaining($0) }
         zoomedID = (zoomedID == fid) ? nil : fid
+        if let previous, previous !== tree { retile(previous) }
         retile(tree)
     }
 
@@ -189,14 +199,14 @@ extension WindowManager {
         guard let fid = focusedID else { return }
         if registry.isFloating(fid) {
             if let (tiled, _) = preferredActiveFocus() { focus(windowID: tiled) }
-        } else if let anyFloating = registry.floating.first {
-            focus(windowID: anyFloating)
+        } else if let float = registry.floating.filter(isVisibleFloat).min(by: { $0.rawValue < $1.rawValue }) {
+            // Visible ones only: focusing a float on another desktop would switch to it.
+            focus(windowID: float)
         }
     }
 
     func closeFocused() {
-        guard let (fid, _) = activeTarget() else { return }
-        registry.window(for: fid)?.close()   // destroyed notification cleans up the tree
+        liveFocusedWindow()?.close()   // destroyed notification cleans up the tree
     }
 
     // MARK: - Desktops (Spaces)
@@ -298,8 +308,7 @@ extension WindowManager {
             return
         }
         keymap = Keymap(config: config)
-        currentMode = Keymap.defaultMode
-        applyKeymap()
+        exitMode()                         // new bindings start in default mode; clears the menu-bar label
         onConfigReloaded?(config)          // refresh the overlay's colors/metrics first…
         retileAll()                        // …then retile, which repositions the halo
         notifyFocusOverlay(pulse: false)   // reflect an enabled/disabled toggle immediately
