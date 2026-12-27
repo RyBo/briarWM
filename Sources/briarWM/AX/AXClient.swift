@@ -5,6 +5,14 @@ import CoreGraphics
 /// optional / Bool rather than trapping, and centralizes the CFType bridging.
 enum AXClient {
 
+    /// Cap how long any one Accessibility call may block. The default is about six seconds,
+    /// and every call runs on the main thread, so a single hung app would freeze tiling and
+    /// hotkeys for that long per call. Setting it on the system-wide element makes it the
+    /// default for the whole process.
+    static func limitMessagingTimeout(seconds: Float = 1) {
+        AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), seconds)
+    }
+
     static func copyAttribute(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
         var value: CFTypeRef?
         return AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success ? value : nil

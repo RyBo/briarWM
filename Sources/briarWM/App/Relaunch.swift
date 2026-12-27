@@ -6,7 +6,9 @@ import AppKit
 enum Relaunch {
     static func now() {
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+        // arguments[0] is whatever was typed, so "briarWM" found on PATH would resolve
+        // against the current directory and fail.
+        proc.executableURL = Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])
         proc.arguments = Array(CommandLine.arguments.dropFirst())
         do {
             try proc.run()
