@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0        # the app's build number is the commit count
+      - run: swift --version
+      - run: make test
+      - run: make check CONFIG=config.example.yaml
+      - run: make app
+      - run: .build/briarWM.app/Contents/MacOS/briarWM --check-config config.example.yaml
