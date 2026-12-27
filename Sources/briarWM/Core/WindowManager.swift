@@ -363,10 +363,22 @@ final class WindowManager: AXEventSink {
 
     /// Desired frames restricted to windows on the visible desktops — the only windows
     /// that should be focus/move targets.
-    func visibleFrames() -> [WinID: CGRect] {
+    ///
+    /// A zoomed window reports its slot in the layout. Its desired frame is the whole screen,
+    /// whose center says nothing about which neighbour is to its left.
+    func visibleFrames(on display: DisplayID? = nil) -> [WinID: CGRect] {
         var out: [WinID: CGRect] = [:]
-        for (_, id) in visibleTiledWindows() { if let f = desiredFrames[id] { out[id] = f } }
+        for (tree, id) in visibleTiledWindows() where display == nil || tree.display == display {
+            if let f = id == zoomedID ? computedFrames(for: tree)?[id] : desiredFrames[id] { out[id] = f }
+        }
         return out
+    }
+
+    /// `tree`'s layout on its display, before any zoom override. nil if the display is gone.
+    private func computedFrames(for tree: BSPTree) -> [WinID: CGRect]? {
+        guard let screen = screens.screen(for: tree.display) else { return nil }
+        let area = screens.tilingAreaAX(for: screen, outerGap: config.gaps.outer)
+        return LayoutEngine.computeFrames(root: tree.root, area: area, innerGap: config.gaps.inner)
     }
 
     /// A window's on-screen frame: the pass snapshot when one is active (and holds the
@@ -428,7 +440,8 @@ final class WindowManager: AXEventSink {
         for (id, rect) in frames { desiredFrames[id] = rect }
         guard isActive(tree) || force else { return }
         Tiler.apply(frames, registry: registry, current: passFrames)
-        if let z = zoomedID, tree.contains(z) { registry.window(for: z)?.raise() }
+        // Only while it has focus, so a float the user opened over it isn't buried.
+        if let z = zoomedID, z == focusedID, tree.contains(z) { registry.window(for: z)?.raise() }
         // Keep the halo tracking the focused window's new slot on resize/move/reflow.
         if let fid = focusedID, tree.contains(fid) { notifyFocusOverlay(pulse: false) }
         refreshStickyState()   // catch implicit clears (zoom removed, workspace-float toggled) too
@@ -556,9 +569,11 @@ final class WindowManager: AXEventSink {
         guard zoomedID != id else { return }
         guard let tree = treeContaining(id),
               let desired = desiredFrames[id],
-              let current = registry.window(for: id)?.frame else { return }
+              let window = registry.window(for: id),
+              let current = window.frame else { return }
         // If a tiled window drifted from its computed slot, the user dragged it: snap back.
-        if !rectsApproxEqual(current, desired, Self.snapBackTolerance) { retile(tree) }
+        // Unless it is on its way into native fullscreen, where a write fights the animation.
+        if !rectsApproxEqual(current, desired, Self.snapBackTolerance), !window.isFullscreen { retile(tree) }
     }
 
     // MARK: - Focus
@@ -571,6 +586,7 @@ final class WindowManager: AXEventSink {
     /// there because `treeContaining` skips parked trees).
     func repairFocusCache(moveFocus: Bool) {
         if let fid = focusedID, let tree = treeContaining(fid), isActive(tree) { return }
+        if focusedFloat() != nil { return }   // a float is in no tree, but its focus is just as valid
         guard let (id, tree) = preferredActiveFocus() else { return }
         Log.logger.debug("focus repair: \(String(describing: focusedID)) → \(id) on display \(tree.display) space \(tree.space) [moveFocus=\(moveFocus)]")
         if moveFocus { focus(windowID: id) } else { setFocused(id) }
@@ -580,7 +596,14 @@ final class WindowManager: AXEventSink {
     func setFocused(_ id: WinID) {
         let changed = focusedID != id
         focusedID = id
-        treeContaining(id)?.focused = id
+        let tree = treeContaining(id)
+        tree?.focused = id
+        // Focusing another tile on a zoomed desktop ends the zoom. Otherwise the next retile
+        // raises the zoomed window again and the keyboard goes to a window nobody can see.
+        if let zoomed = zoomedID, zoomed != id, let tree, tree.contains(zoomed) {
+            zoomedID = nil
+            retile(tree)
+        }
         notifyFocusOverlay(pulse: changed)   // pulse only on a real focus switch
     }
 
@@ -686,16 +709,42 @@ final class WindowManager: AXEventSink {
     /// Space. `focusedID` is a cache fed by AX focus events, which fire unreliably across
     /// desktop switches — so when it points at a hidden tree we re-derive focus from the
     /// active Space instead of silently editing the wrong desktop. Self-heals the cache.
+    ///
+    /// nil while a floating window has focus: it has no tile to act on, and guessing the
+    /// desktop's last tiled window would zoom, resize or send away a window the user isn't in.
     func activeTarget() -> (WinID, BSPTree)? {
         if let fid = focusedID, let tree = treeContaining(fid), isActive(tree) {
             return (fid, tree)                                   // cache valid & visible
         }
+        if focusedFloat() != nil { return nil }
         refreshActiveSpaces()
         if let (id, tree) = preferredActiveFocus() {
             setFocused(id)                                       // self-heal the cache
             return (id, tree)
         }
         return nil
+    }
+
+    /// The focused window when it is a float the user can see, else nil.
+    func focusedFloat() -> WinID? {
+        guard let fid = focusedID, isVisibleFloat(fid) else { return nil }
+        return fid
+    }
+
+    func isVisibleFloat(_ id: WinID) -> Bool {
+        guard registry.isFloating(id), !registry.isMinimized(id),
+              let window = registry.window(for: id) else { return false }
+        return floatIsOnActiveSpace(window)
+    }
+
+    /// The window macOS itself says has focus right now, whether or not briarWM manages it.
+    /// `focusedID` skips dialogs and fixed-size windows, so it can name the window behind the
+    /// one the user is looking at. Anything that can lose work has to ask here instead.
+    func liveFocusedWindow() -> AXWindow? {
+        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return nil }
+        let app = apps[pid]?.element ?? AXUIElementCreateApplication(pid)
+        return AXClient.element(app, kAXFocusedWindowAttribute as String)
+            .map { AXWindow(element: $0, pid: pid) }
     }
 
     /// Assert OS keyboard focus onto a managed window (and update the cache).

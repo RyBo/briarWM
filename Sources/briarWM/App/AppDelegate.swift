@@ -17,6 +17,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
 
+        AXClient.limitMessagingTimeout()
         if PermissionGate.isTrusted(prompt: true) {
             startManager()
         } else {
@@ -45,7 +46,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } catch {
             Log.logger.error("config parse error: \(error) — starting with defaults")
             configError = "\(error)"
-            config = Config()
+            config = ConfigLoader.bundledDefaults()
         }
         let manager = WindowManager(config: config)
         self.manager = manager

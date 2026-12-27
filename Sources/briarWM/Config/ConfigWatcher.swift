@@ -8,6 +8,8 @@ final class ConfigWatcher {
     private var source: DispatchSourceFileSystemObject?
     private var fd: Int32 = -1
     private var debounceItem: DispatchWorkItem?
+    /// True while waiting for the file to exist, so its first appearance counts as a change.
+    private var wasMissing = false
 
     init(url: URL, onChange: @escaping () -> Void) {
         self.url = url
@@ -22,6 +24,7 @@ final class ConfigWatcher {
         guard newFd >= 0 else {
             // File may not exist yet; retry shortly.
             fd = -1
+            wasMissing = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.arm() }
             return
         }
@@ -35,14 +38,22 @@ final class ConfigWatcher {
         src.setCancelHandler { close(newFd) }
         src.resume()
         source = src
+        if wasMissing {
+            wasMissing = false
+            scheduleChange()
+        }
     }
 
-    private func handleEvent() {
-        let flags = source?.data ?? []
+    private func scheduleChange() {
         debounceItem?.cancel()
         let item = DispatchWorkItem { [weak self] in self?.onChange() }
         debounceItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: item)
+    }
+
+    private func handleEvent() {
+        let flags = source?.data ?? []
+        scheduleChange()
         // Atomic saves replace the file; re-arm on the new inode.
         if flags.contains(.delete) || flags.contains(.rename) {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.arm() }

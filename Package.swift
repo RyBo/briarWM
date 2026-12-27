@@ -18,7 +18,8 @@ let package = Package(
                 "Yams",
                 .product(name: "Logging", package: "swift-log"),
             ],
-            path: "Sources/briarWM"
+            path: "Sources/briarWM",
+            resources: [.embedInCode("Resources/config.example.yaml")]
         ),
         .testTarget(
             name: "briarWMTests",

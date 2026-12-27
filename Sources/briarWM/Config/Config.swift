@@ -28,7 +28,7 @@ struct Config: Decodable, Equatable {
         hud = Hud()
     }
 
-    enum CodingKeys: String, CodingKey {
+    enum CodingKeys: String, CodingKey, CaseIterable {
         case modifier, gaps, layout, exec, keybindings, modes, floating, rules, hud
         case focusIndicator = "focus_indicator"
     }
@@ -149,7 +149,7 @@ struct FocusIndicator: Decodable, Equatable {
         self.glow = glow
     }
 
-    enum CodingKeys: String, CodingKey {
+    enum CodingKeys: String, CodingKey, CaseIterable {
         case enabled, color, hold, opacity, glow
         case borderWidth = "border_width"
         case cornerRadius = "corner_radius"
@@ -202,7 +202,7 @@ struct Hud: Decodable, Equatable {
         self.fontSize = fontSize
     }
 
-    enum CodingKeys: String, CodingKey {
+    enum CodingKeys: String, CodingKey, CaseIterable {
         case enabled, hold
         case fadeIn = "fade_in"
         case fadeOut = "fade_out"
@@ -230,7 +230,7 @@ struct Gaps: Decodable, Equatable {
         self.inner = inner; self.outer = outer
     }
 
-    enum CodingKeys: String, CodingKey { case inner, outer }
+    enum CodingKeys: String, CodingKey, CaseIterable { case inner, outer }
 
     init(from decoder: Decoder) throws {
         let d = Self()
@@ -301,7 +301,7 @@ struct LayoutOptions: Decodable, Equatable {
         self.reflowOnMinimize = reflowOnMinimize
     }
 
-    enum CodingKeys: String, CodingKey {
+    enum CodingKeys: String, CodingKey, CaseIterable {
         case defaultRatio = "default_ratio"
         case insertAt = "insert_at"
         case autoSplit = "auto_split"
@@ -340,7 +340,7 @@ struct FloatingRules: Decodable, Equatable {
         self.bundleIds = bundleIds; self.titleRegex = titleRegex
     }
 
-    enum CodingKeys: String, CodingKey {
+    enum CodingKeys: String, CodingKey, CaseIterable {
         case bundleIds = "bundle_ids"
         case titleRegex = "title_regex"
     }
@@ -362,7 +362,7 @@ struct Match: Decodable, Equatable {
     var bundleId: String?
     var titleRegex: String?
 
-    enum CodingKeys: String, CodingKey {
+    enum CodingKeys: String, CodingKey, CaseIterable {
         case bundleId = "bundle_id"
         case titleRegex = "title_regex"
     }
