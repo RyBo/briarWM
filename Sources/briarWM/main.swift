@@ -44,10 +44,16 @@ if CommandLine.arguments.contains("--check-config") {
     }
 }
 
+// Two copies would each snap the other's windows back, and both would answer every hotkey.
+guard let instanceLock = InstanceLock.acquire() else {
+    Log.logger.error("briarWM is already running, exiting")
+    exit(1)
+}
+
 Log.logger.info("briarWM starting")
 
 let delegate = AppDelegate()
 let app = NSApplication.shared
 app.delegate = delegate
 app.setActivationPolicy(.accessory)
-app.run()
+withExtendedLifetime(instanceLock) { app.run() }
