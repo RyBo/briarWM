@@ -262,6 +262,13 @@ extension WindowManager {
               let target = userSpaceID(at: index, in: ds.spaces), target != srcTree.space else { return }
 
         spaces.moveWindow(wid, toSpace: target)           // window-server move (no AX frame change)
+        // macOS 14.5 and later accept this call for another app's window and then ignore it.
+        // Check before touching the layout, or the window gets sized for a desktop it isn't on.
+        guard spaces.spaceIDs(for: wid).contains(target) else {
+            Log.logger.warning("move workspace \(index): macOS ignored the move, leaving the window where it is")
+            NSSound.beep()
+            return
+        }
         detach(fid, from: srcTree)                         // clears zoom/focus/frame bookkeeping
         let dst = ensureTree(space: target, display: display)
         // A window sent onto a floating desktop floats there rather than tiling in — skip the
@@ -305,6 +312,12 @@ extension WindowManager {
     }
 
     func reload() {
+        // Dotfile tools delete the file and write it back. Treating that gap as "no config"
+        // would drop the user's settings, so wait for the file to return.
+        guard FileManager.default.fileExists(atPath: ConfigLoader.configURL.path) else {
+            Log.logger.info("no config file to reload, keeping the current config")
+            return
+        }
         do {
             replaceConfig(try ConfigLoader.load())
         } catch {

@@ -94,7 +94,7 @@ extension WindowManager {
                 }
             }
         }
-        dedupApp(pid: pid, dirty: &dirty)   // collapse any leaves that ended up stacked (mistimed adoption)
+        dedupApp(pid: pid, focused: focused, dirty: &dirty)   // collapse any leaves that ended up stacked (mistimed adoption)
     }
 
     /// Merge native-tab leaves that ended up stacked. Tabs of one group always share their actual
@@ -104,9 +104,8 @@ extension WindowManager {
     /// backstop that recovers from any stray adoption of a background tab (e.g. an AX frame that
     /// wasn't stacked yet when the create notification fired). Runs without any retile in between,
     /// so removing the duplicate promotes the survivor back to the group's original tile.
-    private func dedupApp(pid: pid_t, dirty: inout Set<SpaceID>) {
+    private func dedupApp(pid: pid_t, focused: AXUIElement?, dirty: inout Set<SpaceID>) {
         guard manageTabs, let app = apps[pid] else { return }
-        let focused = app.focusedWindow()
         func isFront(_ id: WinID) -> Bool {
             guard let f = focused, let el = registry.window(for: id)?.element else { return false }
             return CFEqual(f, el)
