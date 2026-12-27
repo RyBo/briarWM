@@ -24,8 +24,9 @@ extension WindowManager {
             if gate.suspend() { Log.logger.info("displays sleeping — reconcile suspended (poll)") }
             return
         }
-        let snapshot = WindowServerSnapshot.capture()
-        if let snapshot, snapshot == lastPollSnapshot {
+        let snapshot = spaces.onscreenWindows()
+        // A held-back reap needs its second look even if nothing moved since.
+        if let snapshot, snapshot == lastPollSnapshot, !gate.needsAnotherLook {
             Log.logger.trace("poll: window server unchanged — skip reconcile")
             return
         }
@@ -63,7 +64,7 @@ extension WindowManager {
         // One on-screen capture for the whole per-app loop + dedup — unless a caller
         // (the poll's snapshot seed) already holds one.
         let ownsOnscreen = passOnscreen == nil
-        if ownsOnscreen { passOnscreen = WindowServerSnapshot.onscreenIDs() }
+        if ownsOnscreen { passOnscreen = spaces.onscreenWindows().map { Set($0.windows.keys) } }
         defer { if ownsOnscreen { passOnscreen = nil } }
         var dirty: Set<SpaceID> = []
 
@@ -71,6 +72,8 @@ extension WindowManager {
         // Space was hidden at startup, and keeps native tab groups to a single tile that
         // follows the front tab.
         for pid in Array(apps.keys) { reconcileApp(pid: pid, dirty: &dirty) }
+
+        bringBackReturned(dirty: &dirty)
 
         // (3) Reap windows whose AX element is gone — the backstop for a missed/misdirected
         // destroy notification (Firefox). After the rebind pass above so a promoted sibling
@@ -84,7 +87,9 @@ extension WindowManager {
             return
         }
 
-        let spaceDisplay = spaceDisplayMap()           // space → owning display, current layout
+        let layout = spaces.displayLayout()
+        let spaceDisplay = Self.owners(in: layout)     // space → owning display
+        restoreParkedTrees(spaceDisplay, dirty: &dirty)
 
         // Keep each tree on the display that currently owns its Space. Display ids and
         // space→display assignments both drift across a monitor reconnect, and a stale
@@ -96,8 +101,9 @@ extension WindowManager {
         // Destructive, so held during a settle (also covers sticky-float demotion, which lives
         // inside it). `repointTreesToOwningDisplay` and `applyPendingRestores` stay ungated —
         // structure-preserving and wanted while settling.
-        if gate.allowsDestructive { rehomeDriftedWindows(spaceDisplay, dirty: &dirty) }
+        if gate.allowsDestructive { rehomeDriftedWindows(layout, dirty: &dirty) }
         applyPendingRestores(dirty: &dirty)    // rebuild desktops whose windows just surfaced
+        dropDeletedDesktops(spaceDisplay)
 
         retileDirtyAndVisible(dirty)
         repairFocusCache(moveFocus: moveFocus)
@@ -116,12 +122,19 @@ extension WindowManager {
 
     /// Re-home each tiled window whose real Space drifted from its tree (float one seen spanning
     /// every desktop twice running), marking both source and destination Spaces dirty.
-    private func rehomeDriftedWindows(_ spaceDisplay: [SpaceID: DisplayID], dirty: inout Set<SpaceID>) {
+    private func rehomeDriftedWindows(_ layout: [DisplaySpaces], dirty: inout Set<SpaceID>) {
+        let spaceDisplay = Self.owners(in: layout)
+        let fullscreen = Set(layout.flatMap(\.spaces).filter { $0.type == SpaceInfo.fullscreenType }.map(\.id))
         // Phase 1: scan without re-homing. Float sticky windows inline (a single-window op),
         // but only *record* genuine drifts, grouped by (source tree, destination Space). The
         // grouping is computed against this stable snapshot of `trees` because phase 2's
         // `ensureTree` can add entries — a group must reflect the pre-move layout.
         var pending: [ObjectIdentifier: (src: BSPTree, dests: [SpaceID: Set<WinID>])] = [:]
+        for id in registry.floating where !registry.isAway(id) {
+            if let window = registry.window(for: id), let space = desktop(of: window), fullscreen.contains(space) {
+                sendAway(id, .fullscreen)
+            }
+        }
         for tree in Array(trees.values) {                 // snapshot: phase 2 mutates `trees`
             for id in tree.windowIDs where !registry.isFloating(id) {
                 guard let element = registry.window(for: id)?.element,
@@ -137,6 +150,12 @@ extension WindowManager {
                 }
                 stickyOnce.remove(id)
                 guard let real = ids.first, real != tree.space else { continue }
+                // Native fullscreen moves a window to a desktop of its own. It will be back.
+                if fullscreen.contains(real) {
+                    sendAway(id, .fullscreen)
+                    dirty.insert(tree.space)
+                    continue
+                }
                 // If this fires every tick for windows you never moved, the window-server's
                 // window→Space numbering disagrees with the managed-space dict key — see
                 // SpacesManager.spaceID(from:) and switch the preferred key.
@@ -151,7 +170,7 @@ extension WindowManager {
             for (dstSpace, moved) in dests {
                 guard let subtree = src.root?.pruned(keeping: { moved.contains($0) }) else { continue }
                 src.removeAll(moved)
-                for id in moved { clearSlotBookkeeping(id, from: src) }
+                for id in moved { clearSlotBookkeeping(id, newFocus: src.focused) }
                 let dst = ensureTree(space: dstSpace, display: spaceDisplay[dstSpace] ?? src.display)
                 if dst.workspaceFloat != nil {
                     // Destination is floating: each dragged-in window floats rather than tiling.
@@ -212,15 +231,46 @@ extension WindowManager {
         spaces.displayLayout().first { $0.displayID == display }
     }
 
-    /// space → owning display, from the current window-server layout. Empty when Space queries
-    /// are unavailable. Drives both `reconcileSpaces` re-homing and parked-tree restoration.
-    private func spaceDisplayMap() -> [SpaceID: DisplayID] {
+    /// space → owning display. Drives both `reconcileSpaces` re-homing and parked-tree restoration.
+    private static func owners(in layout: [DisplaySpaces]) -> [SpaceID: DisplayID] {
         var map: [SpaceID: DisplayID] = [:]
-        for ds in spaces.displayLayout() {
+        for ds in layout {
             guard let d = ds.displayID else { continue }
             for s in ds.spaces { map[s.id] = d }
         }
         return map
+    }
+
+    /// Put back windows that are out of native fullscreen, and any whose un-minimize or unhide
+    /// notification went missing.
+    private func bringBackReturned(dirty: inout Set<SpaceID>) {
+        for (id, reason) in registry.away {
+            guard let window = registry.window(for: id), window.exists else { continue }
+            let stillAway: Bool
+            switch reason {
+            case .minimized:  stillAway = window.isMinimized
+            case .hiddenApp:  stillAway = apps[window.pid]?.isHidden ?? false
+            case .fullscreen: stillAway = window.isFullscreen || isOnFullscreenSpace(window)
+            }
+            if !stillAway { bringBack(id, focus: false, dirty: &dirty) }
+        }
+    }
+
+    /// The window can stop calling itself fullscreen before its desktop is gone.
+    private func isOnFullscreenSpace(_ window: AXWindow) -> Bool {
+        guard let space = desktop(of: window) else { return false }
+        return spaces.displayLayout().contains { $0.spaces.contains { $0.id == space && $0.type == SpaceInfo.fullscreenType } }
+    }
+
+    private func desktop(of window: AXWindow) -> SpaceID? {
+        guard spaces.isAvailable, let wid = spaces.cgWindowID(for: window.element) else { return nil }
+        return spaces.spaceIDs(for: wid).first
+    }
+
+    /// Forget empty trees of desktops that no longer exist.
+    private func dropDeletedDesktops(_ spaceDisplay: [SpaceID: DisplayID]) {
+        for (space, tree) in trees where tree.isEmpty && tree.workspaceFloat == nil
+            && !isActive(tree) && spaceDisplay[space] == nil { trees.removeValue(forKey: space) }
     }
 
     // MARK: - Dead-window reaping
@@ -229,22 +279,17 @@ extension WindowManager {
     /// `kAXUIElementDestroyed` (notably Firefox). Returns the Spaces that need a retile. Never
     /// reaps a merely hidden / off-Space / occluded window (their elements still answer AX).
     private func reapDeadWindows() -> Set<SpaceID> {
-        var scanned = 0
-        var dead: [(tree: BSPTree, id: WinID)] = []
-        for tree in Array(trees.values) + parkedTrees {   // parked trees leak too if dead-but-registered
-            for id in tree.windowIDs where !registry.isFloating(id) {
-                scanned += 1
-                guard let w = registry.window(for: id), isDead(w) else { continue }
-                dead.append((tree, id))
-            }
-        }
+        // Everything registered: tiles, floats, windows that are away, and parked desktops.
+        let all = registry.allIDs
+        let dead = all.filter { registry.window(for: $0).map(isDead) ?? false }
+        let scanned = all.count
 
         // The gate weighs the census: an all-dead read is a window-server transition (drop to
         // settling, hold destructive ops), a partial mass-dead is the Firefox missed-destroy
         // backstop (confirm only on a timed second pass), and anything smaller reaps now. The
         // circuit breaker's continuity now has a time bound, and a prime can't survive a
         // sleep/wake — see `ReconcileGate`.
-        let deadIDs = Set(dead.map(\.id))
+        let deadIDs = Set(dead)
         let wasSettling = gate.state == .settling
         switch gate.census(scanned: scanned, dead: deadIDs, now: Date()) {
         case .unreliable:
@@ -260,10 +305,9 @@ extension WindowManager {
         }
 
         var dirty: Set<SpaceID> = []
-        for (tree, id) in dead {
+        for id in dead {
             Log.logger.info("reap dead window \(id)")
-            forget(id, tree: tree)
-            if trees[tree.space] === tree { dirty.insert(tree.space) }   // parked: recompute only
+            if let tree = forget(id), trees[tree.space] === tree { dirty.insert(tree.space) }   // parked: recompute only
         }
         return dirty
     }
@@ -296,8 +340,19 @@ extension WindowManager {
             Log.logger.info("park tree space \(space) (display \(tree.display) gone)")
         }
 
-        // Restore parked trees whose display is back (keyed by Space, stable across reconnect).
-        let spaceOwner = spaceDisplayMap()
+        var dirty: Set<SpaceID> = []
+        restoreParkedTrees(Self.owners(in: spaces.displayLayout()), dirty: &dirty)
+        reconcileSpaces()
+        retileAll()
+        notifyFocusOverlay(pulse: false)               // land the overlay on the right screen
+    }
+
+    /// Bring back parked trees whose display is connected again (keyed by Space, stable across
+    /// a reconnect). Also part of every reconcile, since a Space can turn up on a display
+    /// without another screen notification.
+    private func restoreParkedTrees(_ spaceOwner: [SpaceID: DisplayID], dirty: inout Set<SpaceID>) {
+        guard !parkedTrees.isEmpty else { return }
+        let valid = Set(screens.displayIDs)
         var stillParked: [BSPTree] = []
         for tree in parkedTrees {
             guard let display = DisplayReconfig.restoreDisplay(
@@ -306,12 +361,9 @@ extension WindowManager {
                 stillParked.append(tree); continue
             }
             restorePark(tree, onto: display)
+            dirty.insert(tree.space)
         }
         parkedTrees = stillParked
-
-        reconcileSpaces()
-        retileAll()
-        notifyFocusOverlay(pulse: false)               // land the overlay on the right screen
     }
 
     /// Reinstate a parked tree on a (re)connected display. Prunes windows that closed while the
@@ -319,19 +371,23 @@ extension WindowManager {
     /// into an existing tree if one already holds the Space. A tree emptied while parked is
     /// dropped (the caller leaves it out of `parkedTrees`).
     private func restorePark(_ tree: BSPTree, onto display: DisplayID) {
-        for id in tree.windowIDs where registry.window(for: id) == nil { tree.remove(id) }
+        tree.removeAll(Set(tree.allWindowIDs.filter { registry.window(for: $0) == nil }))
         // A workspace-float tree is empty by design; let it back through so its saved shape
         // isn't lost when its monitor returns.
         guard !tree.isEmpty || tree.workspaceFloat != nil else { return }
         tree.display = display
-        if let existing = trees[tree.space], existing !== tree {
-            if let root = tree.root {
-                existing.insertSubtree(root, focusedFrame: nil, autoSplit: autoSplit,
-                                       ratio: config.layout.defaultRatio)
+        // The parked tree has the layout worth keeping; add what the new one gained meanwhile.
+        if let existing = trees[tree.space], existing !== tree, let gained = existing.root {
+            for id in existing.allWindowIDs { tree.remove(id) }
+            if tree.workspaceFloat != nil {
+                existing.windowIDs.forEach { adoptIntoWorkspaceFloat($0, tree: tree) }
+            } else {
+                let away = existing.away
+                tree.insertSubtree(gained, autoSplit: autoSplit, ratio: config.layout.defaultRatio)
+                away.forEach { tree.sendAway($0) }
             }
-        } else {
-            trees[tree.space] = tree
         }
+        trees[tree.space] = tree
         Log.logger.info("restore tree space \(tree.space) onto display \(display)")
     }
 }

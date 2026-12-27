@@ -6,7 +6,7 @@ enum HudEvent: Equatable {
     case preselect(Orientation)
     case splitToggled(Orientation)      // the new orientation after the flip
     case float(on: Bool)
-    case zoom(on: Bool)                 // briarWM zoom (zoomedID), not native fullscreen
+    case zoom(on: Bool)                 // briarWM zoom, not native fullscreen
     case workspaceFloat(on: Bool)
     case focusMode(floating: Bool)      // whether focus landed on a floating window
     case bindingMode(String)            // enter only; exit emits no bezel

@@ -2,21 +2,14 @@ import Testing
 import Foundation
 @testable import briarWM
 
-// Serialized: these mutate the shared `LayoutStore.baseDirectory`, so they must not run in
-// parallel with each other. No other suite touches it.
-@Suite(.serialized) struct LayoutStoreTests {
+@Suite struct LayoutStoreTests {
 
     /// Point `LayoutStore` at a throwaway directory for the duration of `body`.
     private func withTempStore(_ body: () throws -> Void) rethrows {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("briarWM-layoutstore-\(UUID().uuidString)", isDirectory: true)
-        let saved = LayoutStore.baseDirectory
-        LayoutStore.baseDirectory = dir
-        defer {
-            LayoutStore.baseDirectory = saved
-            try? FileManager.default.removeItem(at: dir)
-        }
-        try body()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try LayoutStore.$baseDirectory.withValue(dir, operation: body)
     }
 
     private func sampleSnapshot() -> LayoutSnapshot {

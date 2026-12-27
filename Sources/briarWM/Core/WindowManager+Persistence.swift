@@ -57,21 +57,19 @@ extension WindowManager {
                                           root: encoded))
         }
         snapshots.append(contentsOf: pendingRestore.values)
-        guard !snapshots.isEmpty else { return }
-        LayoutStore.save(LayoutSnapshot(savedAt: Date(), bootTime: bootTime, trees: snapshots))
+        // Windows floated by workspace-float mode come back tiled, like their desktop.
+        let byMode = Set(allTrees.flatMap { $0.workspaceFloat?.floated ?? [] })
+        let floats = registry.floating.subtracting(byMode).compactMap(winToCG) + Array(savedFloats)
+        guard !snapshots.isEmpty || !floats.isEmpty else { return }
+        LayoutStore.save(LayoutSnapshot(savedAt: Date(), bootTime: bootTime, trees: snapshots, floating: floats.sorted()))
     }
 
     // MARK: - Restore
 
-    /// Load the on-disk layout and queue every desktop's shape as a pending restore. Called
-    /// once from `start()` between `adoptExistingWindows()` and `retileAll()`. The visible
-    /// desktops apply immediately; hidden ones can't (CGS reports nothing for off-screen
-    /// windows, so their windows sit in a pseudo-Space tree until first discovered) — their
-    /// shapes stay queued and `applyPendingRestores` re-applies them from the reconcile pass
-    /// as windows surface, finalizing when the desktop is first seen.
-    func restoreLayout() {
-        guard spaces.canIdentifyWindows else { return }
-        guard let snap = LayoutStore.load() else { return }
+    /// Read the on-disk layout. Called from `start()` before any window is adopted, since it
+    /// says which ones float.
+    func loadSavedLayout() {
+        guard spaces.canIdentifyWindows, let snap = LayoutStore.load() else { return }
         LayoutStore.delete()   // invalidate-after-use: never restore the same file twice
 
         // A snapshot from before the last reboot can't be matched — window-server ids are
@@ -81,9 +79,17 @@ extension WindowManager {
             Log.logger.debug("layout snapshot from a different boot — ignoring")
             return
         }
-
         for ts in snap.trees where ts.root != nil { pendingRestore[ts.space] = ts }
         pendingRestoreExpiry = Date().addingTimeInterval(600)
+        savedFloats = Set(snap.floating ?? [])
+    }
+
+    /// Put the adopted windows into the saved shapes. The visible desktops apply immediately;
+    /// hidden ones can't (CGS reports nothing for off-screen windows, so their windows sit in a
+    /// pseudo-Space tree until first discovered) — their shapes stay queued and
+    /// `applyPendingRestores` re-applies them from the reconcile pass as windows surface,
+    /// finalizing when the desktop is first seen.
+    func restoreLayout() {
         var dirty: Set<SpaceID> = []
         applyPendingRestores(dirty: &dirty)   // start() retiles everything right after
         if !pendingRestore.isEmpty {
@@ -102,6 +108,7 @@ extension WindowManager {
         if let expiry = pendingRestoreExpiry, Date() > expiry {
             Log.logger.info("layout restore: dropping \(pendingRestore.count) never-seen desktop(s) (expired)")
             pendingRestore.removeAll()
+            savedFloats.removeAll()
             return
         }
         let visible = Set(activeSpace.values)
@@ -111,7 +118,7 @@ extension WindowManager {
             // window-server id → live WinID, over this tree's members only: the snapshot
             // merely rearranges within the desktop.
             var cgToWin: [WindowServerID: WinID] = [:]
-            for id in t.windowIDs {
+            for id in t.allWindowIDs {
                 guard let element = registry.window(for: id)?.element,
                       let cg = spaces.cgWindowID(for: element) else { continue }
                 cgToWin[cg] = id
@@ -125,7 +132,7 @@ extension WindowManager {
             let placed = Set(newRoot.leafWindowIDs())
             let leftovers = t.windowIDs.filter { !placed.contains($0) }
 
-            t.root = newRoot
+            t.replaceRoot(newRoot)
             t.layoutPreset = ts.layoutPreset.flatMap(LayoutPreset.init(rawValue:))
             for id in leftovers {
                 t.insert(id, focusedFrame: insertionHint(for: t),

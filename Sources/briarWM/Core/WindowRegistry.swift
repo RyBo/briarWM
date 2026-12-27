@@ -8,16 +8,24 @@ private struct AXElementKey: Hashable {
     func hash(into hasher: inout Hasher) { hasher.combine(CFHash(element)) }
 }
 
+/// Why a managed window is out of the layout for now.
+enum AwayReason: Equatable {
+    case minimized
+    case hiddenApp      // Cmd+H
+    case fullscreen     // native fullscreen, on a desktop of its own
+}
+
 /// Maps stable `WinID`s to live `AXWindow`s and tracks which windows float.
 final class WindowRegistry {
     private var nextRaw: UInt = 1
     private var byID: [WinID: AXWindow] = [:]
     private var idByElement: [AXElementKey: WinID] = [:]
     private(set) var floating: Set<WinID> = []
-    /// Windows removed from their tree because they were minimized (see `reflow_on_minimize`).
-    /// Kept registered so they aren't re-adopted as new windows, and re-inserted on un-minimize.
-    /// Distinct from `AXWindow.isMinimized`, which reads the live AX attribute.
-    private(set) var minimized: Set<WinID> = []
+    /// Windows that exist but are out of sight. They stay registered so they aren't adopted a
+    /// second time, and a tile keeps its place in its tree (`BSPTree.away`).
+    private(set) var away: [WinID: AwayReason] = [:]
+
+    var allIDs: [WinID] { Array(byID.keys) }
 
     func id(for element: AXUIElement) -> WinID? {
         idByElement[AXElementKey(element: element)]
@@ -53,7 +61,7 @@ final class WindowRegistry {
         if let w = byID[id] { idByElement.removeValue(forKey: AXElementKey(element: w.element)) }
         byID.removeValue(forKey: id)
         floating.remove(id)
-        minimized.remove(id)
+        away.removeValue(forKey: id)
     }
 
     func window(for id: WinID) -> AXWindow? { byID[id] }
@@ -63,8 +71,7 @@ final class WindowRegistry {
     }
     func isFloating(_ id: WinID) -> Bool { floating.contains(id) }
 
-    func setMinimized(_ id: WinID, _ flag: Bool) {
-        if flag { minimized.insert(id) } else { minimized.remove(id) }
-    }
-    func isMinimized(_ id: WinID) -> Bool { minimized.contains(id) }
+    /// nil = the window is back.
+    func setAway(_ id: WinID, _ reason: AwayReason?) { away[id] = reason }
+    func isAway(_ id: WinID) -> Bool { away[id] != nil }
 }

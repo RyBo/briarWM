@@ -1,0 +1,170 @@
+import CoreGraphics
+import Testing
+@testable import briarWM
+
+/// Random sequences of things users, apps and macOS do, on a simulated Mac. After every step
+/// the screen has to make sense, whatever happened before.
+@Suite struct ManagerFuzzTests {
+
+    /// Everything that must hold between any two events.
+    static func problems(_ mac: FakeMac, _ wm: WindowManager) -> [String] {
+        var out: [String] = []
+        for tree in wm.allTrees { out += structuralProblems(tree) }
+
+        let open = Set(mac.windows.compactMap { wm.registry.id(for: $0.element) })
+        for id in wm.registry.allIDs where !open.contains(id) { out.append("\(id) is closed but still registered") }
+
+        for w in mac.windows {
+            guard let id = wm.registry.id(for: w.element) else {
+                if mac.isOnScreen(w), w.resizable, !w.fullscreen { out.append("window \(w.id) is not managed") }
+                continue
+            }
+            let homes = wm.allTrees.filter { $0.contains(id) }.count
+            let expected = wm.registry.isFloating(id) || wm.registry.isAway(id) ? 0 : 1
+            if homes != expected { out.append("\(id) is in \(homes) trees, expected \(expected)") }
+            let outOfSight = w.minimized || w.app.hidden || w.fullscreen
+            if outOfSight != wm.registry.isAway(id) { out.append("\(id) away=\(!outOfSight) but it is \(outOfSight ? "out of" : "in") sight") }
+        }
+
+        for (i, m) in mac.monitors.enumerated() {
+            guard let space = wm.activeSpace[m.id], let tree = wm.trees[space], wm.isActive(tree) else { continue }
+            var frames: [WinID: CGRect] = [:]
+            for id in tree.windowIDs where id != tree.zoomed {
+                guard let w = mac.windows.first(where: { wm.registry.id(for: $0.element) == id }) else { continue }
+                if !mac.isOnScreen(w) { out.append("\(id) holds a tile but is not on screen") }
+                guard let want = wm.desiredFrames[id] else { out.append("\(id) has no computed frame"); continue }
+                // Windows a hair off are left alone on purpose, so compare with the same slack.
+                if !rectsApproxEqual(w.frame, want) { out.append("\(id) is at \(w.frame), should be \(want)") }
+                frames[id] = want
+            }
+            if let z = tree.zoomed {
+                let w = mac.windows.first { wm.registry.id(for: $0.element) == z }
+                if !rectsApproxEqual(w?.frame ?? .zero, mac.tilingArea(wm, i)) { out.append("zoomed \(z) does not fill the screen") }
+            } else {
+                out += layoutProblems(frames, area: mac.tilingArea(wm, i), gap: wm.config.gaps.inner)
+                    .map { "monitor \(i): \($0)" }
+            }
+        }
+
+        if let f = wm.focusedID {
+            let tiled = wm.treeContaining(f).map(wm.isActive) ?? false
+            if !tiled && !wm.isVisibleFloat(f) && !mac.monitors.contains(where: { $0.spaces.contains { $0.type != 0 } }) {
+                out.append("focus is on \(f), which is not on screen")
+            }
+        }
+        return out
+    }
+
+    @Test(arguments: Fuzz.shards)
+    func theScreenAlwaysMakesSense(shard: Int) {
+        for seed in Fuzz.seeds(shard).prefix(max(4, Fuzz.seedsPerShard / 4)) {
+            var rng = SeededRNG(seed: seed)
+            let monitors = Int.random(in: 1...3, using: &rng)
+            FakeMac.run(monitors: monitors) { mac, wm in
+                var log: [String] = []
+                for _ in 0..<60 {
+                    log.append(Self.step(mac, wm, &rng))
+                    mac.pump(wm)
+                    let found = Self.problems(mac, wm)
+                    if !found.isEmpty {
+                        Issue.record("seed \(seed): \(found.joined(separator: "; "))\n\(log.joined(separator: "\n"))")
+                        return
+                    }
+                }
+                // With nothing going on, another pass must leave every window alone.
+                wm.reconcileSpaces()
+                mac.pump(wm)
+                let writes = mac.frameWrites
+                wm.reconcileSpaces()
+                mac.pump(wm)
+                #expect(mac.frameWrites == writes, "seed \(seed): an idle reconcile moved windows")
+            }
+        }
+    }
+
+    static func step(_ mac: FakeMac, _ wm: WindowManager, _ rng: inout SeededRNG) -> String {
+        let visible = mac.windows.filter { mac.isOnScreen($0) && !$0.fullscreen }
+        let some = visible.randomElement(using: &rng)
+        let dir = [Direction.left, .right, .up, .down].randomElement(using: &rng)!
+        func name(_ w: FakeMac.Window) -> String { wm.registry.id(for: w.element)?.description ?? "window \(w.id)" }
+
+        switch Int.random(in: 0..<30, using: &rng) {
+        case 0...4 where mac.windows.count < 10:
+            let app = rng.chance(0.4) ? mac.apps.randomElement(using: &rng) ?? mac.launch(wm) : mac.launch(wm)
+            guard !app.hidden, app !== mac.finder else { return "-" }
+            // Stagger them, or windows of one app would look like tabs of each other.
+            let n = CGFloat(mac.windows.count)
+            let w = mac.open(app, wm, frame: CGRect(x: 100 + 37 * n, y: 100 + 41 * n, width: 500 + n, height: 400),
+                             front: rng.chance(0.8))
+            return "open \(name(w)) in app \(app.pid)"
+        case 5, 6:
+            guard let w = some else { return "-" }
+            let label = "close \(name(w))"
+            mac.close(w, wm)
+            return label
+        case 7, 8:
+            guard let w = some else { return "-" }
+            mac.minimize(w, wm)
+            return "minimize \(name(w))"
+        case 9, 10:
+            guard let w = mac.windows.first(where: { $0.minimized && !$0.app.hidden }) else { return "-" }
+            mac.unminimize(w, wm)
+            return "unminimize \(name(w))"
+        case 11:
+            guard let w = some, !w.app.windows.contains(where: \.fullscreen) else { return "-" }
+            w.app.hidden = true
+            if mac.frontmost === w.app { mac.frontmost = nil }
+            wm.appHidden(pid: w.app.pid)
+            return "hide app \(w.app.pid)"
+        case 12, 13:
+            guard let app = mac.apps.first(where: \.hidden) else { return "-" }
+            app.hidden = false
+            wm.appShown(pid: app.pid)
+            return "show app \(app.pid)"
+        case 14...16:
+            guard let w = some else { return "-" }
+            mac.click(w, wm)
+            return "click \(name(w))"
+        case 17:
+            wm.focusDirection(dir)
+            return "focus \(dir)"
+        case 18, 19:
+            wm.moveDirection(dir)
+            return "move \(dir)"
+        case 20:
+            wm.resizeFocused(dir, 60)
+            return "resize \(dir)"
+        case 21:
+            wm.toggleFullscreen()
+            return "zoom"
+        case 22:
+            wm.toggleFloatFocused()
+            return "toggle float"
+        case 23:
+            wm.toggleWorkspaceFloat()
+            return "toggle workspace float"
+        case 24:
+            if rng.chance(0.5) { wm.balanceFocusedDisplay() } else { wm.cycleLayout() }
+            return "balance or cycle"
+        case 25:
+            guard let w = some, !mac.windows.contains(where: \.fullscreen) else { return "-" }
+            mac.enterFullscreen(w, wm)
+            return "fullscreen \(name(w))"
+        case 26, 27:
+            guard let w = mac.windows.first(where: \.fullscreen) else { return "-" }
+            mac.leaveFullscreen(w, wm)
+            return "leave fullscreen \(name(w))"
+        case 28:
+            guard let app = mac.apps.randomElement(using: &rng), app !== mac.finder,
+                  !app.windows.contains(where: \.fullscreen) else { return "-" }
+            mac.quit(app, wm)
+            return "quit app \(app.pid)"
+        default:
+            guard !mac.windows.contains(where: \.fullscreen) else { return "-" }
+            let m = Int.random(in: 0..<mac.monitors.count, using: &rng)
+            let to = mac.monitors[m].current == mac.monitors[m].spaces[0].id ? 1 : 0
+            mac.switchDesktop(m, to: to, wm)
+            return "macOS desktop \(to) on monitor \(m)"
+        }
+    }
+}

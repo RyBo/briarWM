@@ -40,6 +40,9 @@ struct ReconcileGate {
     /// Reap/rehome/sticky-float run only when fully settled.
     var allowsDestructive: Bool { state == .active }
 
+    /// A verdict is being held back until the next census, so the poll must take one.
+    var needsAnotherLook: Bool { state == .settling || !pendingMassReap.isEmpty }
+
     /// Displays went to sleep. Clears any primed set so it can't confirm across the gap.
     /// Returns true only on a real transition (so the caller logs once).
     mutating func suspend() -> Bool {

@@ -25,7 +25,8 @@ unavailable, briarWM falls back to one tree per display.
   (configurable color, opacity, and fade; off with one line).
 - Native tabs stay one tile. A tab group (Ghostty, Safari, Terminal) tiles as a single
   pane that follows the front tab.
-- Minimize reflow. Minimizing fills the slot and restores it on un-minimize.
+- Windows keep their place. Minimize one, hide its app, or take it fullscreen, and the rest
+  fill the gap. It returns to the same spot at the same size.
 - YAML config with hot reload. A valid config applies on save. A broken one keeps your
   current settings and flags the error in the menu bar.
 - A real app with a menu-bar item and Open at Login, and no Dock icon.

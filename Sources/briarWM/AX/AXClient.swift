@@ -1,9 +1,39 @@
 import ApplicationServices
 import CoreGraphics
 
+/// The four Accessibility calls everything else is built from. A seam for the tests, which run
+/// the window manager against simulated windows.
+protocol AXBackend: Sendable {
+    func copy(_ element: AXUIElement, _ attribute: String) -> (error: AXError, value: CFTypeRef?)
+    func set(_ element: AXUIElement, _ attribute: String, _ value: CFTypeRef) -> AXError
+    func isSettable(_ element: AXUIElement, _ attribute: String) -> Bool
+    func perform(_ element: AXUIElement, _ action: String) -> AXError
+}
+
+struct SystemAX: AXBackend {
+    func copy(_ element: AXUIElement, _ attribute: String) -> (error: AXError, value: CFTypeRef?) {
+        var value: CFTypeRef?
+        let error = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
+        return (error, value)
+    }
+    func set(_ element: AXUIElement, _ attribute: String, _ value: CFTypeRef) -> AXError {
+        AXUIElementSetAttributeValue(element, attribute as CFString, value)
+    }
+    func isSettable(_ element: AXUIElement, _ attribute: String) -> Bool {
+        var settable: DarwinBoolean = false
+        return AXUIElementIsAttributeSettable(element, attribute as CFString, &settable) == .success && settable.boolValue
+    }
+    func perform(_ element: AXUIElement, _ action: String) -> AXError {
+        AXUIElementPerformAction(element, action as CFString)
+    }
+}
+
 /// Thin, crash-safe wrappers over the C Accessibility API. Every call returns an
 /// optional / Bool rather than trapping, and centralizes the CFType bridging.
 enum AXClient {
+    /// Task-local so tests running side by side can each have their own simulated Mac. The app
+    /// never sets it.
+    @TaskLocal static var backend: any AXBackend = SystemAX()
 
     /// Cap how long any one Accessibility call may block. The default is about six seconds,
     /// and every call runs on the main thread, so a single hung app would freeze tiling and
@@ -14,15 +44,14 @@ enum AXClient {
     }
 
     static func copyAttribute(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
-        var value: CFTypeRef?
-        return AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success ? value : nil
+        let (error, value) = backend.copy(element, attribute)
+        return error == .success ? value : nil
     }
 
     /// Raw `AXError` from reading an attribute — lets callers distinguish a destroyed
     /// element (`.invalidUIElement`) or a dead app (`.cannotComplete`) from a normal miss.
     static func attributeError(_ element: AXUIElement, _ attribute: String) -> AXError {
-        var value: CFTypeRef?
-        return AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
+        backend.copy(element, attribute).error
     }
 
     static func string(_ element: AXUIElement, _ attribute: String) -> String? {
@@ -59,28 +88,27 @@ enum AXClient {
     static func setPoint(_ element: AXUIElement, _ attribute: String, _ point: CGPoint) -> Bool {
         var p = point
         guard let value = AXValueCreate(.cgPoint, &p) else { return false }
-        return AXUIElementSetAttributeValue(element, attribute as CFString, value) == .success
+        return backend.set(element, attribute, value) == .success
     }
 
     @discardableResult
     static func setSize(_ element: AXUIElement, _ attribute: String, _ size: CGSize) -> Bool {
         var s = size
         guard let value = AXValueCreate(.cgSize, &s) else { return false }
-        return AXUIElementSetAttributeValue(element, attribute as CFString, value) == .success
+        return backend.set(element, attribute, value) == .success
     }
 
     @discardableResult
     static func setAttribute(_ element: AXUIElement, _ attribute: String, _ value: CFTypeRef) -> Bool {
-        AXUIElementSetAttributeValue(element, attribute as CFString, value) == .success
+        backend.set(element, attribute, value) == .success
     }
 
     static func isSettable(_ element: AXUIElement, _ attribute: String) -> Bool {
-        var settable: DarwinBoolean = false
-        return AXUIElementIsAttributeSettable(element, attribute as CFString, &settable) == .success && settable.boolValue
+        backend.isSettable(element, attribute)
     }
 
     @discardableResult
     static func performAction(_ element: AXUIElement, _ action: String) -> Bool {
-        AXUIElementPerformAction(element, action as CFString) == .success
+        backend.perform(element, action) == .success
     }
 }

@@ -9,6 +9,8 @@ protocol AXEventSink: AnyObject {
     func focusChanged(pid: pid_t)
     func windowMovedOrResized(_ element: AXUIElement, pid: pid_t)
     func appActivated(pid: pid_t)
+    func appHidden(pid: pid_t)
+    func appShown(pid: pid_t)
 }
 
 /// Wraps one running application's AX element and its AXObserver. Translates raw
@@ -32,6 +34,8 @@ final class AXApplication {
     func focusedWindow() -> AXUIElement? {
         AXClient.element(element, kAXFocusedWindowAttribute as String)
     }
+
+    var isHidden: Bool { AXClient.bool(element, kAXHiddenAttribute as String) ?? false }
 
     func start() {
         let callback: AXObserverCallback = { _, element, notification, refcon in
@@ -94,6 +98,10 @@ final class AXApplication {
             sink?.windowMovedOrResized(element, pid: pid)
         case kAXApplicationActivatedNotification:
             sink?.appActivated(pid: pid)
+        case kAXApplicationHiddenNotification:
+            sink?.appHidden(pid: pid)
+        case kAXApplicationShownNotification:
+            sink?.appShown(pid: pid)
         default:
             break
         }
@@ -104,6 +112,8 @@ final class AXApplication {
         kAXFocusedWindowChangedNotification,
         kAXMainWindowChangedNotification,
         kAXApplicationActivatedNotification,
+        kAXApplicationHiddenNotification,
+        kAXApplicationShownNotification,
     ]
     private static let windowNotifications: [String] = [
         kAXUIElementDestroyedNotification,

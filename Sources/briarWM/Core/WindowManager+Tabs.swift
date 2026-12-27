@@ -67,7 +67,7 @@ extension WindowManager {
         // Self-populate the on-screen set when no batch pass holds one, so every caller —
         // present or future — gets tab disambiguation without its own capture.
         let ownsOnscreen = passOnscreen == nil
-        if ownsOnscreen { passOnscreen = WindowServerSnapshot.onscreenIDs() }
+        if ownsOnscreen { passOnscreen = spaces.onscreenWindows().map { Set($0.windows.keys) } }
         defer { if ownsOnscreen { passOnscreen = nil } }
         let focused = manageTabs ? app.focusedWindow() : nil
         var used: Set<WinID> = []
@@ -126,7 +126,9 @@ extension WindowManager {
             cluster.forEach { handled.insert($0.id) }
             guard cluster.count > 1 else { continue }
             let keep = cluster.first(where: { isFront($0.id) }) ?? cluster[0]
-            if let f = focused, registry.id(for: f) == nil {        // ensure the survivor shows the front tab
+            // Ensure the survivor shows the front tab. The focused window may instead be a dialog
+            // or a window elsewhere, which must not take over a tile it has nothing to do with.
+            if let f = focused, registry.id(for: f) == nil, isTab(AXWindow(element: f, pid: pid), of: entries[i].frame) {
                 registry.rebind(keep.id, to: f, pid: pid)
                 app.observe(window: f)
             }
@@ -134,7 +136,7 @@ extension WindowManager {
             for c in cluster where c.id != keep.id {
                 if keepOnscreen && onscreen(c.id) { continue }   // both on-screen → independent, don't collapse
                 Log.logger.info("tab dedup: drop stacked leaf \(c.id) (kept \(keep.id)) @ \(frameStr(c.frame))")
-                forget(c.id, tree: c.tree, newFocus: keep.id)
+                forget(c.id, newFocus: keep.id)
                 dirty.insert(c.tree.space)
             }
             dirty.insert(keep.tree.space)
@@ -165,15 +167,22 @@ extension WindowManager {
         return onscreen(el)
     }
 
-    /// The managed same-app leaf the given window is stacked on (a native tab joins its group at
-    /// the group's frame), or nil if it sits on no existing tile — i.e. it's a standalone window.
+    /// The managed same-app window the given one is stacked on (a native tab joins its group at
+    /// the group's frame), or nil if there is none — i.e. it's a standalone window. Floating
+    /// windows have tabs too, and a new one must not be tiled away from its group.
     private func frameMatchLeaf(pid: pid_t, frame: CGRect?) -> WinID? {
+        let candidates = visibleTiledWindows().map(\.id) + registry.floating.filter(isVisibleFloat)
         var leaves: [(id: WinID, frame: CGRect?)] = []
-        for (_, id) in visibleTiledWindows() {
+        for id in candidates {
             guard let w = registry.window(for: id), w.pid == pid, !w.isMinimized else { continue }
-            leaves.append((id, currentFrame(id) ?? desiredFrames[id]))
+            leaves.append((id, currentFrame(id) ?? desiredFrames[id] ?? floatFrames[id]))
         }
         return nearestStackedLeaf(frame, among: leaves, tolerance: Self.tabStackTolerance)
+    }
+
+    private func isTab(_ window: AXWindow, of frame: CGRect) -> Bool {
+        window.subrole == (kAXStandardWindowSubrole as String) && !window.isMinimized
+            && window.frame.map { rectsApproxEqual($0, frame, Self.tabStackTolerance) } ?? false
     }
 
     /// On a front-tab close, macOS promotes the next tab to the app's focused window. If that
@@ -184,11 +193,9 @@ extension WindowManager {
         // signal can't distinguish. When the signal was available, `classify` adopted independent
         // windows into distinct leaves so they no longer share the vacated frame; in degraded mode
         // this behaves exactly as before the gate existed.
-        guard manageTabs, let app = apps[pid], let vacated = desiredFrames[id],
-              let focused = app.focusedWindow(), registry.id(for: focused) == nil else { return nil }
-        let w = AXWindow(element: focused, pid: pid)
-        guard w.subrole == (kAXStandardWindowSubrole as String), !w.isMinimized,
-              let f = w.frame, rectsApproxEqual(f, vacated, Self.tabStackTolerance) else { return nil }
+        guard manageTabs, let app = apps[pid], let vacated = desiredFrames[id] ?? floatFrames[id],
+              let focused = app.focusedWindow(), registry.id(for: focused) == nil,
+              isTab(AXWindow(element: focused, pid: pid), of: vacated) else { return nil }
         return focused
     }
 

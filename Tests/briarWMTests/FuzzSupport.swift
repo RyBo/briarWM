@@ -53,6 +53,8 @@ func structuralProblems(_ t: BSPTree) -> [String] {
     let ids = t.windowIDs
     if Set(ids).count != ids.count { out.append("duplicate leaves \(ids)") }
     if let f = t.focused, !ids.contains(f) { out.append("focused \(f) is not a leaf") }
+    if let z = t.zoomed, !ids.contains(z) { out.append("zoomed \(z) is not a leaf") }
+    if !t.away.isSubset(of: t.allWindowIDs) { out.append("away \(t.away) names windows with no leaf") }
     if !ids.isEmpty && t.focused == nil { out.append("non-empty tree has no focus") }
     return out
 }

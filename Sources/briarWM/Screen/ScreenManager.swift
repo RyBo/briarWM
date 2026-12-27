@@ -12,16 +12,27 @@ final class ScreenManager {
     private(set) var screens: [ScreenInfo] = []
     /// Height of the screen whose Cocoa origin is (0,0) — the Y-flip constant.
     private(set) var primaryHeight: CGFloat = 0
+    private let read: () -> [ScreenInfo]
+    private let isAsleep: (DisplayID) -> Bool
 
-    init() { refresh() }
+    /// The arguments exist so tests can simulate monitors.
+    init(read: @escaping () -> [ScreenInfo] = ScreenManager.connectedScreens,
+         isAsleep: @escaping (DisplayID) -> Bool = { CGDisplayIsAsleep($0) != 0 }) {
+        self.read = read
+        self.isAsleep = isAsleep
+        refresh()
+    }
 
-    func refresh() {
-        let nsScreens = NSScreen.screens
-        primaryHeight = nsScreens.first?.frame.height ?? 0
-        screens = nsScreens.map { s in
+    static func connectedScreens() -> [ScreenInfo] {
+        NSScreen.screens.map { s in
             let number = (s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
             return ScreenInfo(displayID: number, frame: s.frame, visibleFrame: s.visibleFrame)
         }
+    }
+
+    func refresh() {
+        screens = read()
+        primaryHeight = screens.first?.frame.height ?? 0
     }
 
     var displayIDs: [DisplayID] { screens.map(\.displayID) }
@@ -31,7 +42,7 @@ final class ScreenManager {
     /// (lid closed, no external), AX liveness and CGS Space queries read garbage for windows
     /// that are perfectly fine — reconciliation must not trust them until this is true again.
     var anyDisplayAwake: Bool {
-        screens.contains { CGDisplayIsAsleep($0.displayID) == 0 }
+        screens.contains { !isAsleep($0.displayID) }
     }
 
     /// Tiling rectangle for a screen in AX coordinates, inset by the outer gap.
