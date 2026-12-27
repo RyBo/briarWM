@@ -24,6 +24,10 @@ enum ConfigValidator {
                               ("layout.main_ratio", config.layout.mainRatio)] where !(ratio > 0 && ratio < 1) {
             out.append("\(name): \(ratio) is outside (0, 1)")
         }
+        for (name, gap) in [("gaps.inner", config.gaps.inner), ("gaps.outer", config.gaps.outer)]
+        where !(gap >= 0 && gap <= 200) {
+            out.append("\(name): \(gap) is outside 0 to 200")
+        }
         if config.layout.spacePollInterval < 0 {
             out.append("layout.space_poll_interval: negative disables the backstop poll — use 0 to disable explicitly")
         }
@@ -59,6 +63,13 @@ enum ConfigValidator {
 
         out += bindingIssues(config.keybindings, context: "keybindings", config: config)
         for (name, binds) in config.modes.sorted(by: { $0.key < $1.key }) {
+            if name == Keymap.defaultMode {
+                out.append("modes.default: replaces everything under keybindings, move these there instead")
+                continue
+            }
+            if name != name.lowercased() {
+                out.append("modes.\(name): mode names must be lowercase to be reachable")
+            }
             out += bindingIssues(binds, context: "modes.\(name)", config: config)
             // Entering a mode unregisters every other hotkey, so a mode you can't leave locks
             // you out until briarWM is restarted.
@@ -89,8 +100,14 @@ enum ConfigValidator {
 
     private static func bindingIssues(_ binds: [String: String], context: String, config: Config) -> [String] {
         var out: [String] = []
+        var seen: [KeyCombo: String] = [:]
         for (key, value) in binds.sorted(by: { $0.key < $1.key }) {
-            if KeyCombo.parse(key, defaultMod: config.modifier) == nil {
+            if let combo = KeyCombo.parse(key, defaultMod: config.modifier) {
+                if let other = seen[combo] {
+                    out.append("\(context): \"\(other)\" and \"\(key)\" are the same key, only the last one works")
+                }
+                seen[combo] = key
+            } else {
                 out.append("\(context): \"\(key)\" is not a valid key combo")
             }
             guard let action = Action.parse(value) else {

@@ -36,8 +36,11 @@ final class ScreenManager {
 
     /// Tiling rectangle for a screen in AX coordinates, inset by the outer gap.
     func tilingAreaAX(for screen: ScreenInfo, outerGap: CGFloat) -> CGRect {
-        Geometry.cocoaToAX(screen.visibleFrame, primaryHeight: primaryHeight)
-            .insetBy(dx: outerGap, dy: outerGap)
+        let area = Geometry.cocoaToAX(screen.visibleFrame, primaryHeight: primaryHeight)
+        // Insetting past the middle yields CGRect.null, whose origin is infinite. Leave at
+        // least half the screen, and treat a negative gap as none.
+        let gap = max(0, min(outerGap, min(area.width, area.height) / 4))
+        return area.insetBy(dx: gap, dy: gap)
     }
 
     /// The display whose AX frame contains the center of `axRect` (falls back to primary).

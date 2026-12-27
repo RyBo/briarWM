@@ -111,6 +111,23 @@ import Testing
         #expect(ConfigValidator.issues(in: c).isEmpty)
     }
 
+    @Test func twoSpellingsOfOneKeyAreFlagged() {
+        var c = Config()
+        c.keybindings = ["mod+h": "focus left", "alt+h": "focus right"]
+        #expect(ConfigValidator.issues(in: c).count == 1)
+        c.modifier = "ctrl"                       // now they differ
+        #expect(ConfigValidator.issues(in: c).isEmpty)
+    }
+
+    @Test func unusableGapsAndModeNamesAreFlagged() {
+        var c = Config()
+        c.gaps = Gaps(inner: -30, outer: 5000)
+        #expect(ConfigValidator.issues(in: c).count == 2)
+        c = Config()
+        c.modes = ["Resize": ["escape": "mode default"], "default": ["mod+x": "close"]]
+        #expect(ConfigValidator.issues(in: c).count == 2)
+    }
+
     @Test func badRegexesAreFlagged() {
         var c = Config()
         c.floating.titleRegex = ["^Preferences$", "(unclosed"]
