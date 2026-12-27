@@ -34,12 +34,15 @@ import Testing
                 if !mac.isOnScreen(w) { out.append("\(id) holds a tile but is not on screen") }
                 guard let want = wm.desiredFrames[id] else { out.append("\(id) has no computed frame"); continue }
                 // Windows a hair off are left alone on purpose, so compare with the same slack.
-                if !rectsApproxEqual(w.frame, want) { out.append("\(id) is at \(w.frame), should be \(want)") }
+                // A window with a minimum size takes up more room than its tile.
+                let real = CGRect(origin: want.origin, size: CGSize(width: max(want.width, w.minSize.width),
+                                                                    height: max(want.height, w.minSize.height)))
+                if !rectsApproxEqual(w.frame, real) { out.append("\(id) is at \(w.frame), should be \(want)") }
                 frames[id] = want
             }
             if let z = tree.zoomed {
                 let w = mac.windows.first { wm.registry.id(for: $0.element) == z }
-                if !rectsApproxEqual(w?.frame ?? .zero, mac.tilingArea(wm, i)) { out.append("zoomed \(z) does not fill the screen") }
+                if !rectsApproxEqual(w?.frame ?? .zero, mac.tilingArea(wm, i).union(CGRect(origin: mac.tilingArea(wm, i).origin, size: w?.minSize ?? .zero))) { out.append("zoomed \(z) does not fill the screen") }
             } else {
                 out += layoutProblems(frames, area: mac.tilingArea(wm, i), gap: wm.config.gaps.inner)
                     .map { "monitor \(i): \($0)" }
@@ -62,8 +65,13 @@ import Testing
             let monitors = Int.random(in: 1...3, using: &rng)
             FakeMac.run(monitors: monitors) { mac, wm in
                 var log: [String] = []
+                var unplugged: [FakeMac.Monitor] = []
                 for _ in 0..<60 {
-                    log.append(Self.step(mac, wm, &rng))
+                    if rng.chance(0.06), !mac.windows.contains(where: \.fullscreen) {
+                        log.append(Self.replug(mac, wm, &unplugged, &rng))
+                    } else {
+                        log.append(Self.step(mac, wm, &rng))
+                    }
                     mac.pump(wm)
                     let found = Self.problems(mac, wm)
                     if !found.isEmpty {
@@ -82,6 +90,27 @@ import Testing
         }
     }
 
+    static func replug(_ mac: FakeMac, _ wm: WindowManager, _ unplugged: inout [FakeMac.Monitor],
+                       _ rng: inout SeededRNG) -> String {
+        if let monitor = unplugged.popLast() {
+            mac.plug(monitor)
+            mac.announceDisplayChange(wm)
+            return "plug in \(monitor.uuid)"
+        }
+        if mac.monitors.count > 1 {
+            let monitor = mac.unplug(Int.random(in: 1..<mac.monitors.count, using: &rng))
+            unplugged.append(monitor)
+            mac.announceDisplayChange(wm)
+            return "unplug \(monitor.uuid)"
+        }
+        mac.locked = true
+        wm.displaysWillSleep()
+        mac.advance(60, wm)
+        mac.locked = false
+        mac.announceDisplayChange(wm)
+        return "lock and unlock"
+    }
+
     static func step(_ mac: FakeMac, _ wm: WindowManager, _ rng: inout SeededRNG) -> String {
         let visible = mac.windows.filter { mac.isOnScreen($0) && !$0.fullscreen }
         let some = visible.randomElement(using: &rng)
@@ -95,7 +124,9 @@ import Testing
             // Stagger them, or windows of one app would look like tabs of each other.
             let n = CGFloat(mac.windows.count)
             let w = mac.open(app, wm, frame: CGRect(x: 100 + 37 * n, y: 100 + 41 * n, width: 500 + n, height: 400),
-                             front: rng.chance(0.8))
+                             front: rng.chance(0.8)) { w in
+                if rng.chance(0.15) { w.minSize = CGSize(width: 700, height: 500) }
+            }
             return "open \(name(w)) in app \(app.pid)"
         case 5, 6:
             guard let w = some else { return "-" }

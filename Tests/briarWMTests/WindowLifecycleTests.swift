@@ -253,14 +253,12 @@ import Testing
             expectTiled(mac, wm, right, monitor: 1)
             let before = right.map(\.frame)
             let homes = right.map(\.space)
-            let monitor = mac.unplug(1, wm)
-            wm.screensChanged()
-            mac.pump(wm)
+            let monitor = mac.unplug(1)
+            mac.announceDisplayChange(wm)
             expectTiled(mac, wm, [left])
             mac.plug(monitor)
             for (w, home) in zip(right, homes) { w.space = home }   // macOS puts them back
-            wm.screensChanged()
-            mac.pump(wm)
+            mac.announceDisplayChange(wm)
             #expect(right.map(\.frame) == before)
             expectTiled(mac, wm, [left])
         }
@@ -294,6 +292,105 @@ import Testing
             let next = mac.restart(wm)
             #expect(w.map(\.frame) == before)
             #expect(next.registry.isFloating(next.registry.id(for: w[3].element)!))
+        }
+    }
+
+    /// A reconnect is a burst of notifications while macOS shuffles windows. Reacting to each
+    /// one is what made windows bounce from screen to screen.
+    @Test func nothingMovesUntilTheDisplaysAreQuiet() {
+        FakeMac.run(monitors: 2) { mac, wm in
+            let left = [mac.openApp(wm), mac.openApp(wm)]
+            mac.clickWallpaper(1, wm)
+            let right = mac.openApp(wm)
+            wm.settleSoon("test")                                   // "about to change"
+            let writes = mac.frameWrites
+            _ = mac.unplug(1)
+            mac.pump(wm)
+            for _ in 0..<5 {
+                mac.advance(0.5, wm)
+                wm.settleSoon("test")
+                wm.reconcileSpaces()
+                wm.pollReconcile()
+                wm.resizeFocused(.left, 40)   // keys still work, and wait
+                mac.pump(wm)
+            }
+            #expect(mac.frameWrites == writes)
+            mac.advance(1, wm)
+            expectTiled(mac, wm, left)
+            #expect(right.frame.minX < 1600)
+        }
+    }
+
+    @Test func aDisplayThatNeverGoesQuietIsHandledAnyway() {
+        FakeMac.run(monitors: 2) { mac, wm in
+            let w = [mac.openApp(wm), mac.openApp(wm)]
+            mac.monitors[0].frame.size.width = 1200                 // resolution change
+            for _ in 0..<20 { wm.settleSoon("test"); mac.advance(0.4, wm) }
+            #expect(w.allSatisfy { $0.frame.maxX <= 1200 })         // well before it goes quiet
+            expectTiled(mac, wm, w)
+        }
+    }
+
+    /// While locked, macOS reports nonsense about every window. The display is on, so checking
+    /// only for sleep is not enough.
+    @Test func lockingTheScreenFreezesTheLayout() {
+        FakeMac.run { mac, wm in
+            let w = three(mac, wm)
+            let before = w.map(\.frame)
+            let saved = w.map(\.app.windows)
+            mac.locked = true
+            wm.displaysWillSleep()
+            for x in w { x.app.windows = [] }                       // every window reads as gone
+            wm.reconcileSpaces(); wm.pollReconcile(); mac.advance(30, wm); wm.pollReconcile()
+            #expect(wm.registry.allIDs.count == 3)
+            // Only one reading as gone looks just like a closed window.
+            for (x, list) in zip(w, saved).dropFirst() { x.app.windows = list }
+            wm.pollReconcile(); mac.advance(2, wm); wm.reconcileSpaces()
+            #expect(wm.registry.allIDs.count == 3)
+            for (x, list) in zip(w, saved) { x.app.windows = list }
+            mac.locked = false
+            wm.pollReconcile()                                      // the unlock notification got lost
+            mac.advance(2, wm)
+            #expect(w.map(\.frame) == before)
+            mac.close(w[0], wm)
+            expectTiled(mac, wm, [w[1], w[2]])
+        }
+    }
+
+    // MARK: Work per event
+
+    @Test func switchingAppsDoesNotAskEveryOtherApp() {
+        func cost(apps: Int) -> Int {
+            var reads = 0
+            FakeMac.run { mac, wm in
+                let w = (0..<apps).map { _ in mac.openApp(wm) }
+                mac.bringToFront(w[0])
+                mac.axReads = 0
+                wm.appCameToFront(pid: w[0].app.pid, isRegular: true)
+                mac.pump(wm)
+                reads = mac.axReads
+            }
+            return reads
+        }
+        #expect(cost(apps: 12) <= cost(apps: 3) + 2, "\(cost(apps: 3)) reads with 3 apps, \(cost(apps: 12)) with 12")
+    }
+
+    /// Some apps refuse to get smaller than a certain size.
+    @Test func aWindowThatRefusesItsSizeIsNotAskedForever() {
+        FakeMac.run { mac, wm in
+            let app = mac.launch(wm)
+            let stubborn = mac.open(app, wm) { $0.minSize = CGSize(width: 1000, height: 700) }
+            _ = [mac.openApp(wm), mac.openApp(wm)]
+            for _ in 0..<3 { wm.reconcileSpaces(); mac.pump(wm) }
+            let writes = mac.frameWrites
+            for _ in 0..<5 { wm.reconcileSpaces(); mac.pump(wm) }
+            #expect(mac.frameWrites == writes)
+            // Dragging it away still snaps it back.
+            let home = stubborn.frame.origin
+            stubborn.frame.origin = CGPoint(x: 400, y: 300)
+            wm.windowMovedOrResized(stubborn.element, pid: app.pid)
+            mac.pump(wm)
+            #expect(stubborn.frame.origin == home)
         }
     }
 }

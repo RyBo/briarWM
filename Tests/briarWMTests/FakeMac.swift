@@ -53,6 +53,10 @@ final class FakeMac: @unchecked Sendable {
     var apps: [App] = []
     var frontmost: App?
     var asleep = false
+    var locked = false
+    private var clock = Date(timeIntervalSince1970: 1_000_000)
+    private var timers: [Int: (due: Date, action: () -> Void)] = [:]
+    private var nextTimer = 0
     var mouse = CGPoint(x: -99_999, y: -99_999)
     /// The desktop briarWM made active itself by taking the keyboard.
     var nothingFocused = false
@@ -78,9 +82,13 @@ final class FakeMac: @unchecked Sendable {
 
     // MARK: Building a manager
 
+    /// The simulated apps have no process behind them, which the manager would log for each one.
+    private static let quietLog: Void = Log.setLevel(.critical)
+
     /// Run `body` with a manager that sees only this Mac.
     static func run(monitors: Int = 1, config: Config = Config(),
                     _ body: (FakeMac, WindowManager) throws -> Void) rethrows {
+        _ = quietLog
         let mac = FakeMac(monitors: monitors)
         // Saved layouts go to a scratch folder, never to the real one of whoever runs the tests.
         let dir = FileManager.default.temporaryDirectory
@@ -107,10 +115,18 @@ final class FakeMac: @unchecked Sendable {
 
     func makeManager(_ config: Config = Config()) -> WindowManager {
         let wm = WindowManager(config: config,
-                               screens: ScreenManager(read: { self.screens }, isAsleep: { _ in self.asleep }),
+                               screens: ScreenManager(read: { self.screens }, isAsleep: { _ in self.asleep },
+                                                      isLocked: { self.locked }),
                                spaces: FakeSpaces(self))
         wm.frontmostPID = { self.nothingFocused ? getpid() : self.frontmost?.pid }
         wm.mouseLocation = { self.mouse }
+        wm.now = { self.clock }
+        wm.after = { delay, action in
+            self.nextTimer += 1
+            let id = self.nextTimer
+            self.timers[id] = (self.clock.addingTimeInterval(delay), action)
+            return { self.timers.removeValue(forKey: id) }
+        }
         wm.refreshActiveSpaces()
         for d in wm.screens.displayIDs { wm.ensureTree(space: wm.activeSpace[d]!, display: d) }
         return wm
@@ -238,18 +254,29 @@ final class FakeMac: @unchecked Sendable {
         pump(wm)
     }
 
-    /// Unplug a monitor. macOS moves its windows onto the first one left.
-    func unplug(_ monitor: Int, _ wm: WindowManager) -> Monitor {
+    /// Unplug a monitor. macOS moves its windows onto the first one left. Announces nothing, so
+    /// a test can choose which notifications arrive and when.
+    func unplug(_ monitor: Int) -> Monitor {
         let gone = monitors.remove(at: monitor)
         let lost = Set(gone.spaces.map(\.id))
         for w in windows where lost.contains(w.space) {
             w.space = monitors[0].current
             w.frame.origin = CGPoint(x: monitors[0].frame.minX + 40, y: 60)
+            moved(w)
         }
         return gone
     }
 
     func plug(_ monitor: Monitor) { monitors.append(monitor) }
+
+    /// The burst of notifications a change of monitors causes, and the quiet after it.
+    func announceDisplayChange(_ wm: WindowManager) {
+        for _ in 0..<4 {
+            wm.settleSoon("test")
+            advance(0.3, wm)
+        }
+        advance(2, wm)
+    }
 
     // MARK: Looking at the result
 
@@ -280,6 +307,18 @@ final class FakeMac: @unchecked Sendable {
             pending = []
             batch.forEach { $0(wm) }
         }
+    }
+
+    /// Let time pass, running whatever falls due.
+    func advance(_ seconds: TimeInterval, _ wm: WindowManager) {
+        let end = clock.addingTimeInterval(seconds)
+        while let next = timers.min(by: { ($0.value.due, $0.key) < ($1.value.due, $1.key) }), next.value.due <= end {
+            timers.removeValue(forKey: next.key)
+            clock = max(clock, next.value.due)
+            next.value.action()
+            pump(wm)
+        }
+        clock = end
     }
 
     func bringToFront(_ w: Window) {
@@ -327,8 +366,6 @@ extension FakeMac: AXBackend {
         }
         guard let w = window(element) else { return (.invalidUIElement, nil) }
         switch attribute {
-        case kAXPositionAttribute: var p = w.frame.origin; return (.success, AXValueCreate(.cgPoint, &p))
-        case kAXSizeAttribute:     var s = w.frame.size; return (.success, AXValueCreate(.cgSize, &s))
         case kAXTitleAttribute:    return (.success, w.title as CFString)
         case kAXRoleAttribute:     return (.success, kAXWindowRole as CFString)
         case kAXSubroleAttribute:  return (.success, w.subrole as CFString)
@@ -337,6 +374,11 @@ extension FakeMac: AXBackend {
         case kAXCloseButtonAttribute: return (.success, w.element)
         default: return (.attributeUnsupported, nil)
         }
+    }
+
+    func frame(_ element: AXUIElement) -> CGRect? {
+        axReads += 1
+        return window(element)?.frame
     }
 
     func set(_ element: AXUIElement, _ attribute: String, _ value: CFTypeRef) -> AXError {

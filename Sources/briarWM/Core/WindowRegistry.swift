@@ -21,6 +21,8 @@ final class WindowRegistry {
     private var byID: [WinID: AXWindow] = [:]
     private var idByElement: [AXElementKey: WinID] = [:]
     private(set) var floating: Set<WinID> = []
+    /// Window-server ids, looked up once. Asking for one is a call into the app.
+    private var serverIDs: [WinID: CGWindowID] = [:]
     /// Windows that exist but are out of sight. They stay registered so they aren't adopted a
     /// second time, and a tile keeps its place in its tree (`BSPTree.away`).
     private(set) var away: [WinID: AwayReason] = [:]
@@ -54,17 +56,26 @@ final class WindowRegistry {
         let window = AXWindow(element: newElement, pid: pid)
         byID[id] = window
         idByElement[AXElementKey(element: newElement)] = id
+        serverIDs.removeValue(forKey: id)
         return true
     }
 
     func unregister(_ id: WinID) {
         if let w = byID[id] { idByElement.removeValue(forKey: AXElementKey(element: w.element)) }
         byID.removeValue(forKey: id)
+        serverIDs.removeValue(forKey: id)
         floating.remove(id)
         away.removeValue(forKey: id)
     }
 
     func window(for id: WinID) -> AXWindow? { byID[id] }
+
+    func serverID(of id: WinID, lookUp: (AXUIElement) -> CGWindowID?) -> CGWindowID? {
+        if let known = serverIDs[id] { return known }
+        guard let element = byID[id]?.element, let found = lookUp(element) else { return nil }
+        serverIDs[id] = found
+        return found
+    }
 
     func setFloating(_ id: WinID, _ flag: Bool) {
         if flag { floating.insert(id) } else { floating.remove(id) }

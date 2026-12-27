@@ -27,10 +27,11 @@ enum Log {
             }
             return MultiplexLogHandler(handlers)
         }
-        var l = Logger(label: "briarWM")
-        l.logLevel = level
-        logger = l
+        logger = Logger(label: "briarWM")
+        setLevel(level)
     }
+
+    static func setLevel(_ level: Logger.Level) { logger.logLevel = level }
 
     /// One-file rotation: if the log at `url` is larger than `limit` (default 5 MB),
     /// move it aside to `briarWM.log.1` (replacing any previous `.1`) and start fresh.

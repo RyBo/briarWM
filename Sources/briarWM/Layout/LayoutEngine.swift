@@ -20,21 +20,23 @@ enum LayoutEngine {
 
         case .split(let orientation, let ratio, let a, let b):
             let r = CGFloat(ratio)
+            // Where there is hardly any room left, the gap gives way before the windows do.
+            let gap = min(inner, (orientation == .horizontal ? rect.width : rect.height) / 2)
             if orientation == .horizontal {
-                let usable = max(0, rect.width - inner)
+                let usable = max(0, rect.width - gap)
                 let wA = (usable * r).rounded()
                 let rectA = CGRect(x: rect.minX, y: rect.minY, width: wA, height: rect.height)
                 // B absorbs the rounding remainder so the two children fill `rect` exactly.
-                let rectB = CGRect(x: rect.minX + wA + inner, y: rect.minY,
-                                   width: max(0, rect.width - wA - inner), height: rect.height)
+                let rectB = CGRect(x: rect.minX + wA + gap, y: rect.minY,
+                                   width: max(0, rect.width - wA - gap), height: rect.height)
                 frames(a, rectA, inner, &out)
                 frames(b, rectB, inner, &out)
             } else {
-                let usable = max(0, rect.height - inner)
+                let usable = max(0, rect.height - gap)
                 let hA = (usable * r).rounded()
                 let rectA = CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: hA)
-                let rectB = CGRect(x: rect.minX, y: rect.minY + hA + inner,
-                                   width: rect.width, height: max(0, rect.height - hA - inner))
+                let rectB = CGRect(x: rect.minX, y: rect.minY + hA + gap,
+                                   width: rect.width, height: max(0, rect.height - hA - gap))
                 frames(a, rectA, inner, &out)
                 frames(b, rectB, inner, &out)
             }

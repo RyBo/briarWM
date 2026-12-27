@@ -37,26 +37,34 @@ final class AXApplication {
 
     var isHidden: Bool { AXClient.bool(element, kAXHiddenAttribute as String) ?? false }
 
-    func start() {
+    /// Subscribe to the app's notifications. False when it isn't ready to accept them, which
+    /// is common right after launch. Call again to complete the set.
+    func start() -> Bool {
         let callback: AXObserverCallback = { _, element, notification, refcon in
             guard let refcon = refcon else { return }
             Unmanaged<AXApplication>.fromOpaque(refcon).takeUnretainedValue()
                 .handle(notification as String, element)
         }
-        var obs: AXObserver?
-        guard AXObserverCreate(pid, callback, &obs) == .success, let obs else {
-            Log.logger.warning("AXObserverCreate failed for pid \(pid)")
-            return
-        }
-        observer = obs
         let refcon = Unmanaged.passUnretained(self).toOpaque()
+        if observer == nil {
+            var obs: AXObserver?
+            guard AXObserverCreate(pid, callback, &obs) == .success, let obs else { return false }
+            observer = obs
+            CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .commonModes)
+        }
+        guard let obs = observer else { return false }
+        var complete = true
         for note in Self.appNotifications {
-            AXObserverAddNotification(obs, element, note as CFString, refcon)
+            switch AXObserverAddNotification(obs, element, note as CFString, refcon) {
+            // Some apps don't offer every notification, and asking again won't change that.
+            case .success, .notificationAlreadyRegistered, .notificationUnsupported: break
+            default: complete = false
+            }
         }
         for window in windows() {
             addWindowNotifications(window, refcon: refcon)
         }
-        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .commonModes)
+        return complete
     }
 
     func stop() {

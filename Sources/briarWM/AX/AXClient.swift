@@ -8,6 +8,8 @@ protocol AXBackend: Sendable {
     func set(_ element: AXUIElement, _ attribute: String, _ value: CFTypeRef) -> AXError
     func isSettable(_ element: AXUIElement, _ attribute: String) -> Bool
     func perform(_ element: AXUIElement, _ action: String) -> AXError
+    /// Position and size in one round trip to the app.
+    func frame(_ element: AXUIElement) -> CGRect?
 }
 
 struct SystemAX: AXBackend {
@@ -25,6 +27,18 @@ struct SystemAX: AXBackend {
     }
     func perform(_ element: AXUIElement, _ action: String) -> AXError {
         AXUIElementPerformAction(element, action as CFString)
+    }
+    func frame(_ element: AXUIElement) -> CGRect? {
+        var values: CFArray?
+        let names = [kAXPositionAttribute, kAXSizeAttribute] as CFArray
+        guard AXUIElementCopyMultipleAttributeValues(element, names, [], &values) == .success,
+              let pair = values as? [AnyObject], pair.count == 2,
+              pair.allSatisfy({ CFGetTypeID($0) == AXValueGetTypeID() }) else { return nil }
+        // An attribute that failed comes back as an AXValue holding the error, which these reject.
+        var origin = CGPoint.zero, size = CGSize.zero
+        guard AXValueGetValue(pair[0] as! AXValue, .cgPoint, &origin),
+              AXValueGetValue(pair[1] as! AXValue, .cgSize, &size) else { return nil }
+        return CGRect(origin: origin, size: size)
     }
 }
 
@@ -70,18 +84,6 @@ enum AXClient {
     static func elements(_ element: AXUIElement, _ attribute: String) -> [AXUIElement] {
         guard let v = copyAttribute(element, attribute), CFGetTypeID(v) == CFArrayGetTypeID() else { return [] }
         return (v as? [AXUIElement]) ?? []
-    }
-
-    static func point(_ element: AXUIElement, _ attribute: String) -> CGPoint? {
-        guard let v = copyAttribute(element, attribute), CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
-        var p = CGPoint.zero
-        return AXValueGetValue(v as! AXValue, .cgPoint, &p) ? p : nil
-    }
-
-    static func size(_ element: AXUIElement, _ attribute: String) -> CGSize? {
-        guard let v = copyAttribute(element, attribute), CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
-        var s = CGSize.zero
-        return AXValueGetValue(v as! AXValue, .cgSize, &s) ? s : nil
     }
 
     @discardableResult

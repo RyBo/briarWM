@@ -15,12 +15,7 @@ struct AXWindow: Equatable {
     var role: String? { AXClient.string(element, kAXRoleAttribute as String) }
     var subrole: String? { AXClient.string(element, kAXSubroleAttribute as String) }
 
-    var position: CGPoint? { AXClient.point(element, kAXPositionAttribute as String) }
-    var size: CGSize? { AXClient.size(element, kAXSizeAttribute as String) }
-    var frame: CGRect? {
-        guard let p = position, let s = size else { return nil }
-        return CGRect(origin: p, size: s)
-    }
+    var frame: CGRect? { AXClient.backend.frame(element) }
 
     var isMinimized: Bool { AXClient.bool(element, kAXMinimizedAttribute as String) ?? false }
     var isFullscreen: Bool { AXClient.bool(element, "AXFullScreen") ?? false }

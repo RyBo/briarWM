@@ -4,7 +4,7 @@ import Testing
 /// `DisplaySpaces.currentIsUserSpace` is the pure guard that keeps the loginwindow /
 /// lock-screen Space from being recorded as a display's active Space. When it returns
 /// false, `WindowManager.refreshActiveSpaces` leaves the last-known-good user desktop in
-/// place so tiling resumes cleanly on unlock (`resync`) instead of stalling.
+/// place so tiling resumes cleanly on unlock (`settle`) instead of stalling.
 @Suite struct ActiveSpaceTests {
 
     // type 0 = user, 4 = fullscreen, 2 = system.

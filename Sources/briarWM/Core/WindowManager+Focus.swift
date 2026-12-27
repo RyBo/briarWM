@@ -155,7 +155,7 @@ extension WindowManager {
         refreshActiveSpaces()                                    // a switch may not have been announced yet
         // Right after our own focus change macOS still names the old window for a moment, and
         // keys pressed in quick succession must act on the new one.
-        let landing = focusInFlight.map { Date() < $0.until && $0.id == focusedID } ?? false
+        let landing = focusInFlight.map { now() < $0.until && $0.id == focusedID } ?? false
         if !landing, let live = liveFocusedWindow() {
             if registry.id(for: live.element) != focusedID || focusedID == nil { refreshFocus(pid: live.pid) }
             guard let id = registry.id(for: live.element), !registry.isAway(id) else { return .unmanaged(live) }
@@ -187,7 +187,7 @@ extension WindowManager {
               let window = registry.window(for: id) else { return false }
         // Hidden only if macOS says so. When its desktop can't be read, assume the user sees it:
         // the other guess would hand its commands to a different window.
-        guard spaces.isAvailable, let wid = spaces.cgWindowID(for: window.element),
+        guard spaces.isAvailable, let wid = serverID(of: id),
               case let ids = spaces.spaceIDs(for: wid), ids.count == 1 else { return true }
         return activeSpace.contains { $0.value == ids[0] && !fullscreenDisplays.contains($0.key) }
     }
@@ -233,7 +233,7 @@ extension WindowManager {
     /// Assert OS keyboard focus onto a managed window (and update the cache).
     func focus(windowID id: WinID) {
         guard let window = registry.window(for: id) else { return }
-        focusInFlight = (id, Date().addingTimeInterval(0.4))
+        focusInFlight = (id, now().addingTimeInterval(0.4))
         setFocused(id)
         // Bring the target's process frontmost and make its window key. On macOS 14+ this
         // SkyLight path is the only reliable cross-app focus transfer; activate() is only a
