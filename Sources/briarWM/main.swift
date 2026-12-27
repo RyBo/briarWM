@@ -24,7 +24,8 @@ if CommandLine.arguments.contains("--check-config") {
     }()
     do {
         let cfg = try ConfigLoader.load(from: url)
-        let issues = ConfigValidator.issues(in: cfg)
+        let issues = try ConfigLoader.unknownKeys(in: String(contentsOf: url, encoding: .utf8))
+            + ConfigValidator.issues(in: cfg)
         guard issues.isEmpty else {
             var msg = "❌ \(url.lastPathComponent): \(issues.count) issue(s)\n"
             for issue in issues { msg += "   • \(issue)\n" }

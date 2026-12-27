@@ -44,7 +44,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } catch {
             Log.logger.error("config parse error: \(error) — starting with defaults")
             configError = "\(error)"
-            config = Config()
+            config = ConfigLoader.bundledDefaults()
         }
         let manager = WindowManager(config: config)
         self.manager = manager
