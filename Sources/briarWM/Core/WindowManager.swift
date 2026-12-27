@@ -26,6 +26,12 @@ final class WindowManager: AXEventSink {
     let hotkeys = HotkeyManager()
     /// The app macOS is sending keystrokes to. Replaced in tests.
     var frontmostPID: () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+    /// The time, and "do this in N seconds" (returns a way to call it off). Replaced in tests.
+    var now: () -> Date = Date.init
+    var after: (TimeInterval, @escaping () -> Void) -> () -> Void = { delay, action in
+        let timer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { _ in action() }
+        return { timer.invalidate() }
+    }
     /// Where the pointer is, in Cocoa coordinates. Replaced in tests.
     var mouseLocation: () -> CGPoint = { NSEvent.mouseLocation }
 
@@ -37,7 +43,7 @@ final class WindowManager: AXEventSink {
     var trees: [SpaceID: BSPTree] = [:]
     /// Trees whose display vanished (monitor slept / unplugged / undocked). Their structure
     /// is preserved here — out of `trees`, so they never retile — and restored when the
-    /// display returns (`screensChanged`). Their windows, which macOS relocates to a surviving
+    /// display returns (`settle()`). Their windows, which macOS relocates to a surviving
     /// display, are left untiled until then. This trades dormant windows during the outage for
     /// a faithful layout restore on reconnect, instead of destroying the layout on every blip.
     var parkedTrees: [BSPTree] = []
@@ -80,6 +86,11 @@ final class WindowManager: AXEventSink {
     /// `pendingMassReap` set. Driven by the sleep/wake notifications and the census in
     /// `reapDeadWindows`; see `ReconcileGate`.
     var gate = ReconcileGate()
+    /// Set while monitors are coming and going. See `settleSoon()`.
+    var settling: (since: Date, cancel: () -> Void)?
+    /// The frame last written to a window that then ended up somewhere else, and where that was.
+    /// Some apps refuse small sizes, and asking them again on every pass changes nothing.
+    var refusals: [WinID: (asked: CGRect, got: CGRect?)] = [:]
     /// Saved desktop shapes not yet applied (see WindowManager+Persistence): a hidden desktop's
     /// windows can't be resolved to their Space at startup, so its restore waits here until the
     /// reconcile pass surfaces them. Keyed by Space; entries drop when the desktop is first
@@ -172,31 +183,50 @@ final class WindowManager: AXEventSink {
         retileAll()
     }
 
-    /// Full re-sync after the machine wakes from sleep or the screen unlocks. Across those
-    /// transitions the Space-change / app-activation notifications that normally drive
-    /// tiling fire unreliably, and while locked the visible Space is the loginwindow Space
-    /// — so re-read the active Spaces, re-home any windows that drifted, and re-apply every
-    /// frame. Idempotent; safe to call on each wake/unlock notification.
-    func resync() {
-        // Lift the sleep suspension only once a display is really on: a dark wake fires
-        // didWake while the panel is still off, and reconciling then would trust the same
-        // garbage signals the suspension exists to block. A later wake/unlock notification
-        // (or the poll's self-heal) retries. Wake lands in settling, not active — destructive
-        // reconcile stays held until a census reads windows alive.
-        if !gate.allowsReconcile {
-            guard screens.anyDisplayAwake else { return }   // dark wake: panel still off
-            if gate.wake() { Log.logger.info("displays awake — reconcile resumed (settling)") }
-        }
-        refreshActiveSpaces()
-        reconcileSpaces()
-        retileAll()
-        Log.logger.info("resync after wake/unlock")
+    /// How long the monitors have to stay quiet before briarWM reacts, and the longest it waits
+    /// for that.
+    static let settleDelay: TimeInterval = 0.75
+    static let settleLimit: TimeInterval = 5
+
+    /// A monitor came or went, or the Mac woke up or was unlocked. These arrive in bursts, with
+    /// macOS moving desktops and windows between screens the whole time, and laying out after
+    /// each one made windows bounce from screen to screen. So hold still until it is quiet and
+    /// then do it once.
+    func settleSoon(_ reason: String) {
+        let since = settling?.since ?? now()
+        if settling == nil { Log.logger.info("\(reason): waiting for the displays to settle") }
+        settling?.cancel()
+        let left = Self.settleLimit - now().timeIntervalSince(since)
+        settling = (since, after(max(0, min(Self.settleDelay, left))) { [weak self] in self?.settle() })
     }
 
-    /// Displays went to sleep (lid close, idle sleep, system sleep). Freeze reconciliation
-    /// until `resync()` confirms a display is awake again.
+    /// Bring everything in line with the screens and desktops as they are now. Idempotent.
+    func settle() {
+        settling?.cancel()
+        settling = nil
+        screens.refresh()
+        // A dark wake reports in while the panel is still off, and an unlock can be announced
+        // before it is done. Stay suspended; a later notification or the poll tries again.
+        guard screens.isUsable else {
+            displaysWillSleep()
+            return
+        }
+        // Wake lands in settling, not active: destructive reconcile stays held until a census
+        // reads windows alive.
+        if gate.wake() { Log.logger.info("displays usable — reconcile resumed (settling)") }
+        refusals.removeAll()                           // a different screen may well fit
+        refreshActiveSpaces()
+        parkLostDisplays()
+        reconcileSpaces()
+        retileAll()
+        notifyFocusOverlay(pulse: false)               // land the overlay on the right screen
+        Log.logger.info("settled: \(screens.displayIDs.count) display(s), \(trees.count) desktop tree(s), \(parkedTrees.count) parked")
+    }
+
+    /// Displays went to sleep, the screen was locked, or another user switched in. Freeze
+    /// reconciliation until `settle()` finds a usable display.
     func displaysWillSleep() {
-        if gate.suspend() { Log.logger.info("displays sleeping — reconcile suspended") }
+        if gate.suspend() { Log.logger.info("displays sleeping or locked — reconcile suspended") }
     }
 
     // MARK: - App tracking
@@ -205,10 +235,26 @@ final class WindowManager: AXEventSink {
         guard pid != getpid(), apps[pid] == nil else { return }
         let axApp = AXApplication(pid: pid, sink: self)
         apps[pid] = axApp
-        axApp.start()
+        if !axApp.start() { retryStart(axApp, attempt: 1) }
         var dirty: Set<SpaceID> = []
         reconcileApp(pid: pid, dirty: &dirty)   // tab-aware adopt/rebind/skip
         retile(dirty: dirty)
+    }
+
+    /// An app that is still launching can refuse to report its events. Without them its windows
+    /// would never be tiled, or never let go of.
+    private func retryStart(_ app: AXApplication, attempt: Int) {
+        guard attempt <= 5 else {
+            Log.logger.warning("pid \(app.pid) does not report all its window events")
+            return
+        }
+        _ = after(Double(attempt)) { [weak self] in
+            guard let self, self.apps[app.pid] === app else { return }      // quit meanwhile
+            if !app.start() { self.retryStart(app, attempt: attempt + 1) }
+            var dirty: Set<SpaceID> = []
+            self.reconcileApp(pid: app.pid, dirty: &dirty)
+            self.retile(dirty: dirty)
+        }
     }
 
     func removeApp(pid: pid_t) {
@@ -313,7 +359,7 @@ final class WindowManager: AXEventSink {
     }
 
     private func shouldFloat(_ window: AXWindow, pid: pid_t) -> Bool {
-        if let wid = spaces.cgWindowID(for: window.element), savedFloats.remove(wid) != nil { return true }
+        if !savedFloats.isEmpty, let wid = spaces.cgWindowID(for: window.element), savedFloats.remove(wid) != nil { return true }
         let bundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
         let title = window.title
         if let bundleID, config.floating.bundleIds.contains(bundleID) { return true }
@@ -374,6 +420,7 @@ final class WindowManager: AXEventSink {
     /// Drop what is remembered about `id`'s slot, and move focus to `newFocus` if it had it.
     func clearSlotBookkeeping(_ id: WinID, newFocus: WinID?) {
         desiredFrames.removeValue(forKey: id)
+        refusals.removeValue(forKey: id)
         stickyOnce.remove(id)
         if focusedID == id { focusedID = newFocus }
     }
@@ -511,13 +558,37 @@ final class WindowManager: AXEventSink {
         var frames = LayoutEngine.computeFrames(root: tree.visibleRoot, area: area, innerGap: config.gaps.inner)
         if let z = tree.zoomed { frames[z] = area }   // fullscreen override
         for (id, rect) in frames { desiredFrames[id] = rect }
-        guard isActive(tree) || force else { return }
-        Tiler.apply(frames, registry: registry, current: passFrames)
+        // Mid-reconnect the frames are for a screen arrangement that is about to change. Writing
+        // them would push windows around while macOS is moving them too.
+        guard isActive(tree) || force, settling == nil, gate.allowsReconcile else { return }
+        apply(frames)
         // Only while it has focus, so a float the user opened over it isn't buried.
         if let z = tree.zoomed, z == focusedID { registry.window(for: z)?.raise() }
         // Keep the halo tracking the focused window's new slot on resize/move/reflow.
         if let fid = focusedID, tree.contains(fid) { notifyFocusOverlay(pulse: false) }
         refreshStickyState()   // catch implicit clears (zoom removed, workspace-float toggled) too
+    }
+
+    /// Move live windows to `frames`, leaving alone the ones already there and the ones that
+    /// have shown they won't go.
+    private func apply(_ frames: [WinID: CGRect]) {
+        for (id, target) in frames {
+            guard let window = registry.window(for: id) else { continue }
+            let current = currentFrame(id)
+            if let current {
+                if rectsApproxEqual(current, target) {
+                    refusals.removeValue(forKey: id)
+                    continue
+                }
+                if let last = refusals[id], last.asked == target {
+                    if last.got == current { continue }
+                    refusals[id] = (target, current)
+                } else {
+                    refusals[id] = (target, nil)
+                }
+            }
+            Tiler.move(window, from: current, to: target)
+        }
     }
 
     // MARK: - AXEventSink
@@ -612,6 +683,16 @@ final class WindowManager: AXEventSink {
 
     func focusChanged(pid: pid_t) { appActivated(pid: pid) }
 
+    /// macOS says another app came to the front. Check that app for windows and tabs that went
+    /// unnoticed. The poll looks after the others, and asking every app here made each Cmd+Tab
+    /// as expensive as a full pass.
+    func appCameToFront(pid: pid_t, isRegular: Bool) {
+        // A menu-bar app that opened a real window was not worth tracking when it launched.
+        if apps[pid] == nil, isRegular { addApp(pid: pid) }
+        if config.layout.spacePollInterval > 0 { reconcile(app: pid) } else { reconcileSpaces() }
+        appActivated(pid: pid)
+    }
+
     /// The app in front, or its focused window, changed. Apps in the background report focus
     /// changes too, and following those would aim the next command at a window the user isn't in.
     func appActivated(pid: pid_t) {
@@ -630,7 +711,7 @@ final class WindowManager: AXEventSink {
         }
         if let id = registry.id(for: focused) {
             // While our own focus change is landing, the old window can still report in.
-            if let flight = focusInFlight, flight.id != id, Date() < flight.until { return }
+            if let flight = focusInFlight, flight.id != id, now() < flight.until { return }
             // On another desktop: macOS is about to switch to it, and that repairs the focus.
             if isVisible(id) { setFocused(id) }
             return
@@ -662,7 +743,7 @@ final class WindowManager: AXEventSink {
     }
 
     func windowMovedOrResized(_ element: AXUIElement, pid: pid_t) {
-        guard let id = registry.id(for: element) else { return }
+        guard let id = registry.id(for: element), settling == nil else { return }
         // A floating window carries its focus border along as it's dragged/resized — it has no
         // tiled slot to snap back to, so just reposition the overlay when it's the focused one.
         if registry.isFloating(id) {

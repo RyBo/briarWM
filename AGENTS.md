@@ -78,6 +78,11 @@ Sources/briarWM/
 - **Away windows keep their place.** A minimized, hidden or native-fullscreen window stays in
   its tree as an away leaf (`BSPTree.away`) that the layout closes over. Use `windowIDs` for
   what is laid out and `allWindowIDs` for every leaf.
+- **Display changes go through `settleSoon()`.** A reconnect, wake or unlock is a burst of
+  notifications with macOS moving windows the whole time. Nothing touches a window until it has
+  been quiet for `settleDelay` (or `settleLimit` has passed), then `settle()` does it once.
+- **An app switch looks at that one app** (`reconcile(app:)`). Only the poll and desktop
+  switches ask every app, because each question is a round trip to that app.
 - **Commands ask `currentFocus()`** what they act on. `focusedID` is a cache fed by events and
   knows nothing about dialogs, so don't aim a command with it.
 - **Test whole scenarios on `FakeMac`** (`Tests/briarWMTests/FakeMac.swift`): simulated

@@ -12,16 +12,18 @@ extension WindowManager {
     /// app activation, display reconfig, wake) call `reconcileSpaces` directly and never
     /// skip.
     func pollReconcile() {
-        // Self-heal path for the sleep suspension: if every wake notification was missed,
-        // the first tick with a lit display resumes reconciliation (into settling).
+        guard settling == nil else { return }
+        let usable = screens.isUsable
         if !gate.allowsReconcile {
-            guard screens.anyDisplayAwake else { return }
-            if gate.wake() { Log.logger.info("displays awake — reconcile resumed (settling) (poll)") }
-        } else if !screens.anyDisplayAwake {
-            // Self-suspend: the poll can fire in the gap between displays going dark and the
-            // sleep notification arriving, when every liveness signal is already garbage. Beat
-            // the notification so a pre-sleep pass never primes a reap.
-            if gate.suspend() { Log.logger.info("displays sleeping — reconcile suspended (poll)") }
+            // Self-heal: if every wake notification was missed, the first tick with a usable
+            // display picks up again.
+            if usable { settleSoon("display is back") }
+            return
+        }
+        guard usable else {
+            // The poll can fire between the displays going dark and the sleep notification
+            // arriving, when every liveness signal is already garbage.
+            displaysWillSleep()
             return
         }
         let snapshot = spaces.onscreenWindows()
@@ -47,17 +49,10 @@ extension WindowManager {
     /// `moveFocus` is true only for a genuine user-facing Space switch (the
     /// `activeSpaceDidChange` notification) — then focus is asserted onto the now-visible
     /// desktop. Every other caller (the backstop poll, app activation, display reconfig,
-    /// resync) leaves it false so reconciliation only *repairs the focus cache* and never
+    /// settling) leaves it false so reconciliation only *repairs the focus cache* and never
     /// steals OS keyboard focus out from under the user.
     func reconcileSpaces(moveFocus: Bool = false) {
-        // Dark-display self-suspend, one choke point for every notification-driven caller
-        // (Space change, app activation, screensChanged, resync): any of them can land here
-        // in the gap before the sleep notification arrives, when every signal is already
-        // garbage. Beat the notification so no pre-sleep pass reconciles.
-        if gate.allowsReconcile, !screens.anyDisplayAwake {
-            if gate.suspend() { Log.logger.info("displays sleeping — reconcile suspended") }
-        }
-        guard gate.allowsReconcile else { return }     // displays asleep: every signal is garbage
+        guard readyToReconcile() else { return }
         refreshActiveSpaces()                          // (1) keep activeSpace fresh
         passFrames = snapshotVisibleFrames()           // one AX read per window for the whole pass
         defer { passFrames = nil }
@@ -110,6 +105,30 @@ extension WindowManager {
         notifyFocusOverlay(pulse: false)               // reposition/hide after a Space shuffle
     }
 
+    /// Whether anything macOS reports can be trusted right now. The one choke point for every
+    /// notification-driven caller: any of them can land in the gap before the sleep
+    /// notification arrives, or in the middle of a reconnect.
+    private func readyToReconcile() -> Bool {
+        guard settling == nil else { return false }
+        if !screens.isUsable { displaysWillSleep() }
+        return gate.allowsReconcile
+    }
+
+    /// The part of a reconcile that concerns one app: windows and tabs it opened, and ones
+    /// that are back in sight or on another desktop. Leaves reaping to the full pass, whose
+    /// census needs to see every window.
+    func reconcile(app pid: pid_t) {
+        guard readyToReconcile(), apps[pid] != nil else { return }
+        refreshActiveSpaces()
+        var dirty: Set<SpaceID> = []
+        reconcileApp(pid: pid, dirty: &dirty)
+        bringBackReturned(only: pid, dirty: &dirty)
+        if spaces.isAvailable, gate.allowsDestructive {
+            rehomeDriftedWindows(spaces.displayLayout(), only: pid, dirty: &dirty)
+        }
+        retile(dirty: dirty)
+    }
+
     /// Re-point each tree at the display that currently owns its Space, marking any that moved dirty.
     private func repointTreesToOwningDisplay(_ spaceDisplay: [SpaceID: DisplayID], dirty: inout Set<SpaceID>) {
         for tree in trees.values {
@@ -122,7 +141,8 @@ extension WindowManager {
 
     /// Re-home each tiled window whose real Space drifted from its tree (float one seen spanning
     /// every desktop twice running), marking both source and destination Spaces dirty.
-    private func rehomeDriftedWindows(_ layout: [DisplaySpaces], dirty: inout Set<SpaceID>) {
+    private func rehomeDriftedWindows(_ layout: [DisplaySpaces], only pid: pid_t? = nil, dirty: inout Set<SpaceID>) {
+        func concerns(_ id: WinID) -> Bool { pid == nil || registry.window(for: id)?.pid == pid }
         let spaceDisplay = Self.owners(in: layout)
         let fullscreen = Set(layout.flatMap(\.spaces).filter { $0.type == SpaceInfo.fullscreenType }.map(\.id))
         // Phase 1: scan without re-homing. Float sticky windows inline (a single-window op),
@@ -130,15 +150,15 @@ extension WindowManager {
         // grouping is computed against this stable snapshot of `trees` because phase 2's
         // `ensureTree` can add entries — a group must reflect the pre-move layout.
         var pending: [ObjectIdentifier: (src: BSPTree, dests: [SpaceID: Set<WinID>])] = [:]
-        for id in registry.floating where !registry.isAway(id) {
-            if let window = registry.window(for: id), let space = desktop(of: window), fullscreen.contains(space) {
+        // Windows with no tile on a connected monitor: floats, and those of an unplugged one.
+        for id in Array(registry.floating) + parkedTrees.flatMap(\.windowIDs) where !registry.isAway(id) && concerns(id) {
+            if let space = desktop(of: id), fullscreen.contains(space) {
                 sendAway(id, .fullscreen)
             }
         }
         for tree in Array(trees.values) {                 // snapshot: phase 2 mutates `trees`
-            for id in tree.windowIDs where !registry.isFloating(id) {
-                guard let element = registry.window(for: id)?.element,
-                      let wid = spaces.cgWindowID(for: element) else { continue }
+            for id in tree.windowIDs where !registry.isFloating(id) && concerns(id) {
+                guard let wid = serverID(of: id) else { continue }
                 let ids = spaces.spaceIDs(for: wid)
                 if ids.count > 1 {                        // sticky twice in a row → float it
                     guard stickyOnce.contains(id) else { stickyOnce.insert(id); continue }
@@ -190,7 +210,7 @@ extension WindowManager {
     /// Skip displays whose current Space isn't a user desktop: while the screen is locked
     /// the loginwindow Space is reported as current, and recording it would make `isActive`
     /// false for every real tree (tiling silently stops). Keeping the last-known-good user
-    /// Space through the locked interval lets `resync()` restore tiling cleanly on unlock.
+    /// Space through the locked interval lets `settle()` restore tiling cleanly on unlock.
     func refreshActiveSpaces() {
         if spaces.isAvailable {
             for ds in spaces.displayLayout() {
@@ -243,27 +263,30 @@ extension WindowManager {
 
     /// Put back windows that are out of native fullscreen, and any whose un-minimize or unhide
     /// notification went missing.
-    private func bringBackReturned(dirty: inout Set<SpaceID>) {
+    private func bringBackReturned(only pid: pid_t? = nil, dirty: inout Set<SpaceID>) {
         for (id, reason) in registry.away {
-            guard let window = registry.window(for: id), window.exists else { continue }
+            guard let window = registry.window(for: id), pid == nil || window.pid == pid, window.exists else { continue }
             let stillAway: Bool
             switch reason {
             case .minimized:  stillAway = window.isMinimized
             case .hiddenApp:  stillAway = apps[window.pid]?.isHidden ?? false
-            case .fullscreen: stillAway = window.isFullscreen || isOnFullscreenSpace(window)
+            case .fullscreen: stillAway = window.isFullscreen || isOnFullscreenSpace(id)
             }
             if !stillAway { bringBack(id, focus: false, dirty: &dirty) }
         }
     }
 
     /// The window can stop calling itself fullscreen before its desktop is gone.
-    private func isOnFullscreenSpace(_ window: AXWindow) -> Bool {
-        guard let space = desktop(of: window) else { return false }
+    private func isOnFullscreenSpace(_ id: WinID) -> Bool {
+        guard let space = desktop(of: id) else { return false }
         return spaces.displayLayout().contains { $0.spaces.contains { $0.id == space && $0.type == SpaceInfo.fullscreenType } }
     }
 
-    private func desktop(of window: AXWindow) -> SpaceID? {
-        guard spaces.isAvailable, let wid = spaces.cgWindowID(for: window.element) else { return nil }
+    /// The window-server id of a managed window.
+    func serverID(of id: WinID) -> CGWindowID? { registry.serverID(of: id, lookUp: spaces.cgWindowID(for:)) }
+
+    private func desktop(of id: WinID) -> SpaceID? {
+        guard spaces.isAvailable, let wid = serverID(of: id) else { return nil }
         return spaces.spaceIDs(for: wid).first
     }
 
@@ -281,7 +304,13 @@ extension WindowManager {
     private func reapDeadWindows() -> Set<SpaceID> {
         // Everything registered: tiles, floats, windows that are away, and parked desktops.
         let all = registry.allIDs
-        let dead = all.filter { registry.window(for: $0).map(isDead) ?? false }
+        // A window macOS is showing is alive, and that list costs one call instead of one per
+        // window. Only the ones out of sight need asking.
+        let shown = passOnscreen ?? []
+        let dead = all.filter { id in
+            if let wid = serverID(of: id), shown.contains(wid) { return false }
+            return registry.window(for: id).map(isDead) ?? false
+        }
         let scanned = all.count
 
         // The gate weighs the census: an all-dead read is a window-server transition (drop to
@@ -291,7 +320,7 @@ extension WindowManager {
         // sleep/wake — see `ReconcileGate`.
         let deadIDs = Set(dead)
         let wasSettling = gate.state == .settling
-        switch gate.census(scanned: scanned, dead: deadIDs, now: Date()) {
+        switch gate.census(scanned: scanned, dead: deadIDs, now: now()) {
         case .unreliable:
             if !wasSettling && gate.state == .settling {
                 Log.logger.info("all \(dead.count)/\(scanned) windows read dead — window-server transition, destructive reconcile deferred")
@@ -322,29 +351,20 @@ extension WindowManager {
 
     // MARK: - Display reconfiguration
 
-    func screensChanged() {
-        screens.refresh()
-        refreshActiveSpaces()
+    /// Park trees whose display vanished instead of destroying their layout. They leave `trees`
+    /// (so they never retile) and wait in `parkedTrees` for the monitor to return.
+    func parkLostDisplays() {
         let valid = Set(screens.displayIDs)
         guard !valid.isEmpty else { return }   // every display gone (system sleeping): keep trees intact
         fullscreenDisplays.formIntersection(valid)
         if let last = lastFocusedDisplay, !valid.contains(last) { lastFocusedDisplay = nil }
-
-        // Park trees whose display vanished instead of destroying their layout. They leave
-        // `trees` (so they never retile) and wait in `parkedTrees` for the monitor to return.
-        // (Snapshot first — we mutate `trees` in the loop.)
-        let orphaned = trees.filter { !valid.contains($0.value.display) }
-        for (space, tree) in orphaned {
+        for (space, tree) in trees where !valid.contains(tree.display) {
             trees.removeValue(forKey: space)
             parkedTrees.append(tree)
             Log.logger.info("park tree space \(space) (display \(tree.display) gone)")
         }
-
         var dirty: Set<SpaceID> = []
         restoreParkedTrees(Self.owners(in: spaces.displayLayout()), dirty: &dirty)
-        reconcileSpaces()
-        retileAll()
-        notifyFocusOverlay(pulse: false)               // land the overlay on the right screen
     }
 
     /// Bring back parked trees whose display is connected again (keyed by Space, stable across

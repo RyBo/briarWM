@@ -14,12 +14,15 @@ final class ScreenManager {
     private(set) var primaryHeight: CGFloat = 0
     private let read: () -> [ScreenInfo]
     private let isAsleep: (DisplayID) -> Bool
+    private let isLocked: () -> Bool
 
     /// The arguments exist so tests can simulate monitors.
     init(read: @escaping () -> [ScreenInfo] = ScreenManager.connectedScreens,
-         isAsleep: @escaping (DisplayID) -> Bool = { CGDisplayIsAsleep($0) != 0 }) {
+         isAsleep: @escaping (DisplayID) -> Bool = { CGDisplayIsAsleep($0) != 0 },
+         isLocked: @escaping () -> Bool = ScreenManager.sessionIsLocked) {
         self.read = read
         self.isAsleep = isAsleep
+        self.isLocked = isLocked
         refresh()
     }
 
@@ -38,11 +41,20 @@ final class ScreenManager {
     var displayIDs: [DisplayID] { screens.map(\.displayID) }
     func screen(for id: DisplayID) -> ScreenInfo? { screens.first { $0.displayID == id } }
 
-    /// True when at least one enumerated display is powered on. While every display sleeps
-    /// (lid closed, no external), AX liveness and CGS Space queries read garbage for windows
-    /// that are perfectly fine — reconciliation must not trust them until this is true again.
-    var anyDisplayAwake: Bool {
-        screens.contains { !isAsleep($0.displayID) }
+    /// True when a display is on and the user is logged in at it. With every display asleep,
+    /// the screen locked, or another user switched in, AX liveness and CGS Space queries read
+    /// garbage for windows that are perfectly fine — reconciliation must not trust them until
+    /// this is true again.
+    var isUsable: Bool {
+        screens.contains { !isAsleep($0.displayID) } && !isLocked()
+    }
+
+    /// Reads the state instead of remembering lock and unlock notifications, which get lost.
+    static func sessionIsLocked() -> Bool {
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        let locked = (session["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue ?? false
+        let present = (session["kCGSSessionOnConsoleKey"] as? NSNumber)?.boolValue ?? true
+        return locked || !present
     }
 
     /// Tiling rectangle for a screen in AX coordinates, inset by the outer gap.

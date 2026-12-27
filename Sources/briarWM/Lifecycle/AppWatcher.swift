@@ -35,40 +35,47 @@ final class AppWatcher {
             self?.manager.reconcileSpaces(moveFocus: true)
         })
 
-        // App activation often coincides with the user finishing a drag-to-desktop;
-        // reconcile opportunistically (cheap — only active trees ever touch AX).
         tokens.append(ws.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
-                                     object: nil, queue: .main) { [weak self] _ in
-            self?.manager.reconcileSpaces()
+                                     object: nil, queue: .main) { [weak self] note in
+            if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+                self?.manager.appCameToFront(pid: app.processIdentifier, isRegular: app.activationPolicy == .regular)
+            }
         })
 
-        tokens.append(NotificationCenter.default.addObserver(
-            forName: NSApplication.didChangeScreenParametersNotification,
-            object: nil, queue: .main) { [weak self] _ in
-            self?.manager.screensChanged()
-        })
+        // Monitors, wake and unlock all end in the same place. They come in bursts, and none
+        // of them says when macOS is done, so the manager waits for them to go quiet.
+        // `screenIsLocked`/`screenIsUnlocked` are private-but-stable distributed notifications.
+        let distributed = DistributedNotificationCenter.default()
+        let unsettling: [(NotificationCenter, Notification.Name, String)] = [
+            (.default, NSApplication.didChangeScreenParametersNotification, "display change"),
+            (ws, NSWorkspace.didWakeNotification, "wake"),
+            (ws, NSWorkspace.screensDidWakeNotification, "display wake"),
+            (ws, NSWorkspace.sessionDidBecomeActiveNotification, "user switched back"),
+            (distributed, Notification.Name("com.apple.screenIsUnlocked"), "unlock"),
+        ]
+        for (center, name, reason) in unsettling {
+            tokens.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.manager.settleSoon(reason)
+            })
+        }
+        // The notification above comes after macOS has begun moving windows off a monitor. This
+        // one comes first.
+        CGDisplayRegisterReconfigurationCallback(Self.displayWillChange, Unmanaged.passUnretained(self).toOpaque())
 
-        // Display/system sleep: between lid close and actual sleep the poll can still fire,
-        // and every liveness signal (AX exists, CGS window id, Space membership) reads "gone"
-        // for windows that are fine — suspend the reconcile gate until a wake path settles it.
-        let sleep: (Notification) -> Void = { [weak self] _ in self?.manager.displaysWillSleep() }
-        tokens.append(ws.addObserver(forName: NSWorkspace.screensDidSleepNotification,
-                                     object: nil, queue: .main, using: sleep))
-        tokens.append(ws.addObserver(forName: NSWorkspace.willSleepNotification,
-                                     object: nil, queue: .main, using: sleep))
-
-        // Returning from sleep or screen unlock fires neither a reliable Space-change nor
-        // an app-activation notification, and while locked the active Space is the
-        // loginwindow Space — so force a full re-sync to restore tiling on wake/unlock.
-        // `screenIsUnlocked` is a private-but-stable DistributedNotificationCenter name.
-        let resync: (Notification) -> Void = { [weak self] _ in self?.manager.resync() }
-        tokens.append(ws.addObserver(forName: NSWorkspace.didWakeNotification,
-                                     object: nil, queue: .main, using: resync))
-        tokens.append(ws.addObserver(forName: NSWorkspace.screensDidWakeNotification,
-                                     object: nil, queue: .main, using: resync))
-        tokens.append(DistributedNotificationCenter.default().addObserver(
-            forName: Notification.Name("com.apple.screenIsUnlocked"),
-            object: nil, queue: .main, using: resync))
+        // Between lid close and actual sleep the poll can still fire, and every liveness signal
+        // (AX exists, CGS window id, Space membership) reads "gone" for windows that are fine.
+        // The same goes for the lock screen and another user's session.
+        let darkening: [(NotificationCenter, Notification.Name)] = [
+            (ws, NSWorkspace.screensDidSleepNotification),
+            (ws, NSWorkspace.willSleepNotification),
+            (ws, NSWorkspace.sessionDidResignActiveNotification),
+            (distributed, Notification.Name("com.apple.screenIsLocked")),
+        ]
+        for (center, name) in darkening {
+            tokens.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.manager.displaysWillSleep()
+            })
+        }
 
         // Backstop: a Mission Control *drag-to-thumbnail* that doesn't switch the active
         // Space fires neither an AX nor a Space-change notification, so the source gap
@@ -82,8 +89,19 @@ final class AppWatcher {
         }
     }
 
+    private static let displayWillChange: CGDisplayReconfigurationCallBack = { _, flags, refcon in
+        guard flags.contains(.beginConfigurationFlag), let refcon else { return }
+        let watcher = Unmanaged<AppWatcher>.fromOpaque(refcon).takeUnretainedValue()
+        if Thread.isMainThread {
+            watcher.manager.settleSoon("display change")
+        } else {
+            DispatchQueue.main.async { watcher.manager.settleSoon("display change") }
+        }
+    }
+
     deinit {
         pollTimer?.invalidate()
+        CGDisplayRemoveReconfigurationCallback(Self.displayWillChange, Unmanaged.passUnretained(self).toOpaque())
         // Tokens span three centers (workspace, default, distributed); removing a token
         // from a center that doesn't hold it is a harmless no-op, so clear all three.
         let ws = NSWorkspace.shared.notificationCenter

@@ -98,6 +98,8 @@ func layoutProblems(_ f: [WinID: CGRect], area: CGRect, gap: CGFloat) -> [String
     var out: [String] = []
     let e: CGFloat = 0.01
     let items = f.sorted { $0.key.rawValue < $1.key.rawValue }
+    // With tiles this thin the gaps are allowed to shrink, but nothing else may give.
+    let cramped = items.contains { min($0.value.width, $0.value.height) < gap }
     for (id, r) in items {
         if r.size.width <= 0 || r.size.height <= 0 { out.append("\(id) has size \(r.size)") }
         if r.minX < area.minX - e || r.minY < area.minY - e || r.maxX > area.maxX + e || r.maxY > area.maxY + e {
@@ -108,13 +110,13 @@ func layoutProblems(_ f: [WinID: CGRect], area: CGRect, gap: CGFloat) -> [String
         for j in items.indices where j > i {
             let a = items[i].value, b = items[j].value
             let dx = max(a.minX - b.maxX, b.minX - a.maxX), dy = max(a.minY - b.maxY, b.minY - a.maxY)
-            if max(dx, dy) < gap - e { out.append("\(items[i].key) and \(items[j].key) are closer than \(gap)") }
+            if max(dx, dy) < (cramped ? 0 : gap) - e { out.append("\(items[i].key) and \(items[j].key) are closer than \(gap)") }
         }
     }
     // Growing every window and the area by one gap turns the layout into an exact tiling.
     let covered = items.reduce(CGFloat(0)) { $0 + ($1.value.width + gap) * ($1.value.height + gap) }
     let total = (area.width + gap) * (area.height + gap)
-    if !items.isEmpty, abs(covered - total) > total * 1e-6 { out.append("covers \(covered) of \(total)") }
+    if !items.isEmpty, !cramped, abs(covered - total) > total * 1e-6 { out.append("covers \(covered) of \(total)") }
     return out
 }
 

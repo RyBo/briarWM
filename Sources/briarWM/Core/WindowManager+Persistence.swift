@@ -38,8 +38,7 @@ extension WindowManager {
             return
         }
         let winToCG: (WinID) -> WindowServerID? = { id in
-            guard let element = self.registry.window(for: id)?.element else { return nil }
-            return self.spaces.cgWindowID(for: element)
+            self.serverID(of: id)
         }
         var snapshots: [TreeSnapshot] = []
         for tree in Array(trees.values) + parkedTrees {
@@ -80,7 +79,7 @@ extension WindowManager {
             return
         }
         for ts in snap.trees where ts.root != nil { pendingRestore[ts.space] = ts }
-        pendingRestoreExpiry = Date().addingTimeInterval(600)
+        pendingRestoreExpiry = now().addingTimeInterval(600)
         savedFloats = Set(snap.floating ?? [])
     }
 
@@ -105,7 +104,7 @@ extension WindowManager {
     /// rearrangements are never overwritten. Entries expire ten minutes after startup.
     func applyPendingRestores(dirty: inout Set<SpaceID>) {
         guard !pendingRestore.isEmpty else { return }
-        if let expiry = pendingRestoreExpiry, Date() > expiry {
+        if let expiry = pendingRestoreExpiry, now() > expiry {
             Log.logger.info("layout restore: dropping \(pendingRestore.count) never-seen desktop(s) (expired)")
             pendingRestore.removeAll()
             savedFloats.removeAll()
@@ -119,8 +118,7 @@ extension WindowManager {
             // merely rearranges within the desktop.
             var cgToWin: [WindowServerID: WinID] = [:]
             for id in t.allWindowIDs {
-                guard let element = registry.window(for: id)?.element,
-                      let cg = spaces.cgWindowID(for: element) else { continue }
+                guard let cg = serverID(of: id) else { continue }
                 cgToWin[cg] = id
             }
             let resolve: (WindowServerID) -> WinID? = { cgToWin[$0] }

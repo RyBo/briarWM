@@ -46,6 +46,17 @@ import Foundation
         #expect(approx(f[WinID(2)]!.width, 250))
     }
 
+    /// Tiles squeezed thinner than the gap stay on the screen.
+    @Test func gapShrinksWhenThereIsNoRoom() {
+        var root = BSPNode(leaf: WinID(1))
+        for n in 2...6 {
+            root = BSPNode(split: .horizontal, ratio: 0.1, first: root, second: BSPNode(leaf: WinID(UInt(n))))
+        }
+        let area = CGRect(x: 0, y: 0, width: 1000, height: 600)
+        let frames = LayoutEngine.computeFrames(root: root, area: area, innerGap: 10)
+        #expect(frames.values.allSatisfy { $0.width >= 0 && area.contains($0) })
+    }
+
     @Test func zeroGap() {
         let root = BSPNode(split: .horizontal, ratio: 0.5,
                            first: BSPNode(leaf: WinID(1)), second: BSPNode(leaf: WinID(2)))

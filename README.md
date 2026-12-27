@@ -16,7 +16,8 @@ unavailable, briarWM falls back to one tree per display.
   outer gaps.
 - Per-desktop layouts. Each macOS Space keeps its own tree. Move a window to another
   desktop and the source refills the gap while the destination tiles it in.
-- Multi-monitor. One tree per display and desktop.
+- Multi-monitor. One tree per display and desktop. Unplug a monitor, sleep, or lock the
+  screen and the layouts are left alone, then put back once the displays have settled.
 - Resize (direct and a modal mode), balance, toggle split orientation, zoom to fill the
   tiling area, floating windows, per-app float rules, and live gaps tweaks.
 - Preset layouts. `cycle layout` snaps the desktop through even/main/tiled presets,

@@ -163,8 +163,8 @@ extension WindowManager {
     }
 
     private func onscreen(_ id: WinID) -> Bool {
-        guard let el = registry.window(for: id)?.element else { return false }
-        return onscreen(el)
+        guard let onscreen = passOnscreen, let wid = serverID(of: id) else { return false }
+        return onscreen.contains(wid)
     }
 
     /// The managed same-app window the given one is stacked on (a native tab joins its group at
