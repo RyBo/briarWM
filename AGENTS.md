@@ -84,6 +84,10 @@ Sources/briarWM/
   otherwise.
 - **Floats need a home.** A tile belongs to its tree's workspace, a float to
   `ws.floatHome[id]`. Change floating only through `setFloating`, never on the registry.
+- **Focus changes come back late.** macOS carries out `focus(windowID:)` a moment after it
+  returns, and a report about it looks just like the user pressing Cmd+Tab. `FocusFlight` keeps
+  track of what we asked for. Go through `focus` / `focusNothing` and `whoseFocusChange`, or two
+  quick key presses can send the user back and forth.
 - **Hidden windows are the user's windows.** Whatever ends briarWM has to run
   `showAllWindows()`, and `layout.json` must hold enough to find them after a crash.
 - **Away windows keep their place.** A minimized, hidden or native-fullscreen window stays in
@@ -100,6 +104,8 @@ Sources/briarWM/
   monitors, apps and windows driven through the real `WindowManager`. `ManagerFuzzTests` runs
   random sequences on it. Set `BRIARWM_FUZZ_SEEDS=400` for a longer run, or
   `BRIARWM_FUZZ_SEED=1234` to replay one that failed, with briarWM's log.
+  `FakeMac` can also be slow or stubborn (`focusDelay`, `staleList`, `App.hung`), which is where
+  the bugs are.
 - **Coordinates:** everything in the tiling path is AX (top-left origin). Convert exactly
   once at the NSScreen boundary via `Geometry`.
 

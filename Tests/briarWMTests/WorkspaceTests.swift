@@ -1,3 +1,4 @@
+import ApplicationServices
 import CoreGraphics
 import Foundation
 import Testing
@@ -295,7 +296,323 @@ import Testing
         }
     }
 
+    /// The window list can still have a window that is already gone.
+    @Test func closingWithALaggingWindowListDoesNotTakeYouElsewhere() {
+        run { mac, wm in
+            let app = mac.launch(wm)
+            let away = mac.open(app, wm)
+            wm.switchToDesktop(2)
+            let stays = mac.openApp(wm)
+            let closes = mac.open(app, wm)
+            mac.advance(1, wm)
+            wm.pollReconcile()
+            mac.staleList = mac.windowList
+            closes.closed = true
+            app.windows.removeAll { $0 === closes }
+            app.focused = away
+            wm.focusChanged(pid: app.pid)
+            mac.advance(1, wm)
+            mac.staleList = nil
+            wm.windowDestroyed(closes.element, pid: app.pid)
+            mac.advance(1, wm)
+            #expect(shown(mac, wm) == [2])
+            #expect(mac.isSeen(stays))
+        }
+    }
+
+    /// A window that fades out is still there when the keyboard has already moved on.
+    @Test func aWindowThatTakesItsTimeToCloseDoesNotTakeYouElsewhere() {
+        run { mac, wm in
+            let app = mac.launch(wm)
+            let away = mac.open(app, wm)
+            wm.switchToDesktop(2)
+            let stays = mac.openApp(wm)
+            let closes = mac.open(app, wm)
+            mac.advance(1, wm)
+            app.focused = away
+            wm.focusChanged(pid: app.pid)
+            mac.advance(0.12, wm)
+            mac.close(closes, wm)
+            mac.advance(1, wm)
+            #expect(shown(mac, wm) == [2])
+            #expect(mac.keyWindow === stays)
+        }
+    }
+
+    // MARK: Slow and quick
+
+    /// macOS carries out a focus change a moment after it's asked to. When the next switch comes
+    /// before that, the late one must not count as the user going back.
+    @Test(arguments: [0.02, 0.08, 0.15, 0.3, 0.6, 1.0], [true, false])
+    func quickSwitchesEndWhereTheLastOneWent(delay: TimeInterval, empty: Bool) {
+        for gap in [0.03, 0.06, 0.1, 0.2, 0.35, 0.5, 0.9] {
+            run { mac, wm in
+                let first = mac.openApp(wm)
+                wm.switchToDesktop(2)
+                let second = empty ? nil : mac.openApp(wm)
+                mac.advance(3, wm)
+                mac.focusDelay = { delay }
+                wm.switchToDesktop(1)
+                mac.advance(gap, wm)
+                wm.switchToDesktop(2)
+                for step in 0..<100 {
+                    mac.advance(0.05, wm)
+                    if step % 30 == 7 { wm.pollReconcile() }
+                    #expect(shown(mac, wm) == [2], "gap \(gap), \(Double(step) * 0.05)s later")
+                    if shown(mac, wm) != [2] { return }
+                }
+                #expect(mac.keyWindow === second, "gap \(gap)")
+                #expect(!mac.isSeen(first))
+                // From here on, going there really is the user's wish.
+                mac.click(first, wm)
+                mac.advance(3, wm)
+                #expect(shown(mac, wm) == [1], "gap \(gap)")
+                #expect(mac.keyWindow === first, "gap \(gap)")
+            }
+        }
+    }
+
+    /// The first of two focus changes can also arrive last.
+    @Test func focusChangesArrivingInTheWrongOrderAreSortedOut() {
+        run { mac, wm in
+            let first = mac.openApp(wm)
+            wm.switchToDesktop(2)
+            let second = mac.openApp(wm)
+            mac.advance(3, wm)
+            mac.focusDelay = { 0.3 }
+            wm.switchToDesktop(1)
+            mac.advance(0.05, wm)
+            mac.focusDelay = { 0.01 }
+            wm.switchToDesktop(2)
+            mac.advance(0.3, wm)
+            #expect(mac.keyWindow === first, "the late one took it")
+            mac.advance(1, wm)
+            #expect(shown(mac, wm) == [2])
+            #expect(mac.keyWindow === second)
+        }
+    }
+
+    /// Two windows of one app: activating it can bring up the wrong one first.
+    @Test func switchingBetweenWindowsOfOneAppStaysPut() {
+        run { mac, wm in
+            let app = mac.launch(wm)
+            let first = mac.open(app, wm)
+            wm.switchToDesktop(2)
+            let second = mac.open(app, wm)
+            mac.advance(3, wm)
+            mac.focusDelay = { 0.2 }
+            wm.switchToDesktop(1)
+            wm.focusChanged(pid: app.pid)           // it still names the second one
+            mac.advance(3, wm)
+            #expect(shown(mac, wm) == [1])
+            #expect(mac.keyWindow === first)
+            #expect(!mac.isSeen(second))
+        }
+    }
+
+    @Test func aWindowWithASheetIsFoundToo() {
+        run { mac, wm in
+            let document = mac.openApp(wm)
+            document.sheet = AXUIElementCreateApplication(990_001)
+            wm.switchToDesktop(2)
+            _ = mac.openApp(wm)
+            mac.advance(2, wm)
+            mac.bringToFront(document)
+            wm.appCameToFront(pid: document.app.pid, isRegular: true)
+            mac.advance(2, wm)
+            #expect(shown(mac, wm) == [1])
+            #expect(mac.isSeen(document))
+        }
+    }
+
+    /// Even if nobody said that the app came to the front, and no window has moved since.
+    @Test func typingIntoAHiddenWindowIsNoticedByThePoll() {
+        run { mac, wm in
+            let first = mac.openApp(wm)
+            wm.switchToDesktop(2)
+            _ = mac.openApp(wm)
+            for _ in 0..<3 { mac.advance(1.5, wm); wm.pollReconcile(); mac.pump(wm) }
+            mac.bringToFront(first)
+            for _ in 0..<2 { mac.advance(1.5, wm); wm.pollReconcile(); mac.pump(wm) }
+            #expect(shown(mac, wm) == [1])
+        }
+    }
+
+    @Test func aHungAppIsHiddenOnceItRecovers() {
+        run { mac, wm in
+            let w = mac.openApp(wm)
+            wm.pollReconcile()
+            mac.advance(1, wm)
+            w.app.hung = true
+            wm.switchToDesktop(2)
+            _ = mac.openApp(wm)
+            for _ in 0..<16 { mac.advance(1.5, wm); wm.pollReconcile(); mac.pump(wm) }
+            #expect(mac.isSeen(w), "nothing can be done yet")
+            w.app.hung = false
+            for _ in 0..<24 { mac.advance(1.5, wm); wm.pollReconcile(); mac.pump(wm) }
+            #expect(!mac.isSeen(w))
+        }
+    }
+
+    @Test func smallWindowsStayWhereTheyOpen() {
+        run { mac, wm in
+            let app = mac.openApp(wm).app
+            let place = CGRect(x: 300, y: 700, width: 220, height: 30)
+            let bar = mac.open(app, wm, frame: place) { $0.subrole = "AXDialog"; $0.resizable = false }
+            #expect(bar.frame == place)
+        }
+    }
+
+    /// With the mouse on another monitor. briarWM takes the keyboard itself then, and macOS
+    /// reports that like any app coming to the front.
+    @Test func anEmptyWorkspaceKeepsYouOnItsMonitor() {
+        run(monitors: 2) { mac, wm in
+            _ = mac.openApp(wm)
+            mac.mouse = CGPoint(x: 2400, y: 500)
+            wm.switchToDesktop(5)
+            mac.advance(1, wm)
+            #expect(wm.currentWorkspaceNumber == 5)
+            let fresh = mac.openApp(wm)
+            #expect(wm.homeWorkspace(of: id(fresh, wm)!) == WindowManager.workspace(5))
+        }
+    }
+
+    @Test func theNumberFollowsAWindowToTheNextMonitor() {
+        run(monitors: 2) { mac, wm in
+            _ = mac.openApp(wm)
+            #expect(wm.currentWorkspaceNumber == 1)
+            wm.moveDirection(.right)
+            #expect(wm.currentWorkspaceNumber == 2)
+        }
+    }
+
+    /// Some apps open a window exactly where the last one is, which here is out of sight. The
+    /// window list doesn't have the new one yet.
+    @Test func aNewWindowIsNotATabOfAHiddenOne() {
+        run { mac, wm in
+            let old = mac.openApp(wm)
+            wm.switchToDesktop(2)
+            _ = mac.openApp(wm)
+            mac.advance(1, wm)
+            mac.staleList = mac.windowList
+            let fresh = mac.open(old.app, wm, frame: old.frame)
+            mac.staleList = nil
+            mac.advance(1, wm)
+            wm.pollReconcile()
+            mac.advance(1, wm)
+            #expect(shown(mac, wm) == [2])
+            #expect(wm.homeWorkspace(of: id(old, wm)!) == WindowManager.workspace(1))
+            #expect(wm.homeWorkspace(of: id(fresh, wm)!) == WindowManager.workspace(2))
+        }
+    }
+
+    @Test func theNextTabOfAHiddenWindowStaysHidden() {
+        run { mac, wm in
+            let app = mac.launch(wm)
+            let front = mac.open(app, wm)
+            let next = FakeMac.Window(element: AXUIElementCreateApplication(990_100), id: 5_900_000, app: app, frame: front.frame)
+            app.windows.append(next)
+            wm.switchToDesktop(2)
+            let here = mac.openApp(wm)
+            mac.advance(1, wm)
+            let alone = here.frame
+            next.frame = front.frame
+            mac.staleList = mac.windowList
+            next.space = front.space            // the app lists it, macOS doesn't show it
+            wm.reconcileSpaces()
+            #expect(id(next, wm) == nil, "a tab behind another is not a window")
+            mac.staleList = nil
+            // The shell in the front tab exits and the next tab takes its place.
+            front.closed = true
+            app.windows.removeAll { $0 === front }
+            app.focused = next
+            wm.windowDestroyed(front.element, pid: app.pid)
+            for _ in 0..<2 { mac.advance(1.5, wm); wm.pollReconcile(); mac.pump(wm) }
+            #expect(here.frame == alone)
+            #expect(wm.homeWorkspace(of: id(next, wm)!) == WindowManager.workspace(1))
+            #expect(!mac.isSeen(next))
+        }
+    }
+
     // MARK: Fullscreen
+
+    /// macOS is already sliding to the desktop of the window you picked. Asking for the same
+    /// thing in the middle of that is asking for trouble.
+    @Test(arguments: [false, true]) func switchingAppsOutOfFullscreenIsLeftToMacOS(elsewhere: Bool) {
+        run { mac, wm in
+            let w = mac.openApp(wm)
+            if elsewhere { wm.switchToDesktop(2) }
+            let video = mac.openApp(wm)
+            mac.enterFullscreen(video, wm)
+            mac.advance(1, wm)
+            mac.desktopSwitches = 0
+            w.app.focused = w
+            mac.frontmost = w.app
+            wm.appCameToFront(pid: w.app.pid, isRegular: true)
+            mac.advance(0.5, wm)
+            mac.showDesktop(w.space, on: 0)
+            mac.advance(1, wm)
+            #expect(mac.desktopSwitches == 0)
+            #expect(mac.isSeen(w))
+            #expect(mac.keyWindow === w)
+        }
+    }
+
+    /// Unless the window waits on another monitor, where macOS sees no reason to leave fullscreen.
+    @Test func aWindowParkedOnAnotherMonitorEndsFullscreen() {
+        run(monitors: 2) { mac, wm in
+            let w = mac.openApp(wm), stays = mac.openApp(wm)
+            let video = openOnTheRight(mac, wm)
+            mac.enterFullscreen(video, wm)
+            mac.click(w, wm)
+            wm.moveFocusedToDesktop(2)
+            mac.advance(1, wm)
+            #expect(!mac.isSeen(w))
+            mac.click(w, wm)
+            mac.advance(1, wm)
+            #expect(mac.isSeen(w))
+            #expect(wm.screens.displayForAXRect(w.frame) == mac.monitors[1].id)
+            #expect(mac.isSeen(stays))
+        }
+    }
+
+    /// The middle one of three monitors has no corner of its own to hide windows in.
+    @Test(arguments: [0, 2]) func hiddenWindowsKeepAwayFromAFullscreenMonitor(side: Int) {
+        run(monitors: 3) { mac, wm in
+            mac.clickWallpaper(side, wm)
+            let video = mac.openApp(wm, on: side)
+            mac.clickWallpaper(1, wm)
+            let w = mac.openApp(wm, on: 1)
+            mac.enterFullscreen(video, wm)
+            mac.click(w, wm)
+            wm.switchToDesktop(7)
+            mac.advance(2, wm)
+            wm.reconcileSpaces()
+            #expect(!mac.isSeen(w))
+            #expect(w.space != video.space)
+            #expect(wm.registry.away.count == 1, "only the video")
+            wm.switchToDesktop(WindowManager.workspaceNumber(wm.homeWorkspace(of: id(w, wm)!)!)!)
+            mac.advance(2, wm)
+            #expect(mac.isSeen(w))
+        }
+    }
+
+    @Test func anotherMonitorsDesktopDoesNotMatterForAHiddenWindow() {
+        run(monitors: 3) { mac, wm in
+            mac.clickWallpaper(1, wm)
+            let w = mac.openApp(wm, on: 1)
+            wm.switchToDesktop(7)
+            mac.advance(1, wm)
+            for side in [0, 2] { mac.switchDesktop(side, to: 1, wm) }
+            mac.advance(1, wm)
+            #expect(wm.registry.away.isEmpty)
+            #expect(wm.workspaceList().map(\.number).contains(2))
+            mac.clickWallpaper(1, wm)
+            wm.switchToDesktop(2)
+            mac.advance(1, wm)
+            #expect(mac.isSeen(w))
+        }
+    }
 
     @Test func switchingLeavesAFullscreenWindow() {
         run { mac, wm in

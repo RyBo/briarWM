@@ -153,7 +153,9 @@ extension WindowManager {
         if ownWorkspaces, leaf == nil, !isFront, let shown = passOnscreen,
            let wid = spaces.cgWindowID(for: element), shown[wid] == nil, apps[pid]?.isHidden != true { return .ignore }
         let claimed = leaf.map { used.contains($0) } ?? false
-        let independent = leaf.map { onscreen(element) && onscreen($0) } ?? false
+        // Some apps open a new window right where their last one is, which can be out of sight.
+        // While that one is still there it isn't the tab this one replaced.
+        let independent = leaf.map { onscreen($0) && (onscreen(element) || isFront && ws.hidden[$0] != nil) } ?? false
         return tabDecision(frameMatch: leaf, isFront: isFront, leafAlreadyUsed: claimed,
                            bothOnscreen: independent)
     }
@@ -197,7 +199,7 @@ extension WindowManager {
         // signal can't distinguish. When the signal was available, `classify` adopted independent
         // windows into distinct leaves so they no longer share the vacated frame; in degraded mode
         // this behaves exactly as before the gate existed.
-        guard manageTabs, let app = apps[pid], let vacated = desiredFrames[id] ?? floatFrames[id],
+        guard manageTabs, let app = apps[pid], let vacated = ws.hidden[id] ?? desiredFrames[id] ?? floatFrames[id],
               let focused = app.focusedWindow(), registry.id(for: focused) == nil,
               isTab(AXWindow(element: focused, pid: pid), of: vacated) else { return nil }
         // Tiles of the same size on another macOS desktop look just like it.

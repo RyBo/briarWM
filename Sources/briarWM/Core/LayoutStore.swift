@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 /// Reads/writes the on-disk layout snapshot at `~/.local/state/briarWM/layout.json`.
 /// Foundation-only — it never touches AX/CGS. The WindowManager builds the `LayoutSnapshot`
@@ -44,6 +45,13 @@ enum LayoutStore {
 
     static func delete() {
         try? FileManager.default.removeItem(at: fileURL)
+    }
+
+    /// Different for every login, also without a reboot in between.
+    static func currentSession() -> UInt32? {
+        var id = SecuritySessionId()
+        var attributes = SessionAttributeBits()
+        return SessionGetInfo(callerSecuritySession, &id, &attributes) == errSecSuccess ? id : nil
     }
 
     /// The kernel's boot time, from `sysctl kern.boottime`. Persisted alongside a snapshot so

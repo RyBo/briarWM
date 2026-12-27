@@ -24,10 +24,12 @@ enum Geometry {
     /// macOS never lets a window leave the screen altogether: it keeps the title bar's height
     /// above the bottom edge. Sideways it allows all but one pixel, so a bottom corner leaves a
     /// strip one pixel wide. The window hangs over the side, which must not be where the next
-    /// monitor begins. `home` is tried first, then every other monitor.
-    static func hidingSpot(for size: CGSize, home: CGRect, monitors: [CGRect]) -> CGPoint {
+    /// monitor begins. `home` is tried first, then every other monitor. The window joins the
+    /// macOS desktop of the monitor it ends up on, so `covered` ones, which show a fullscreen
+    /// window, are no place for it.
+    static func hidingSpot(for size: CGSize, home: CGRect, monitors: [CGRect], avoiding covered: [CGRect] = []) -> CGPoint {
         var best: (spot: CGPoint, showing: CGFloat)?
-        for m in [home] + monitors.filter({ $0 != home }) {
+        for m in [home] + monitors.filter({ $0 != home && !covered.contains($0) }) {
             for x in [m.maxX - 1, m.minX + 1 - size.width] {
                 let lands = CGRect(x: x, y: m.maxY - keptTitleBar, width: size.width, height: size.height)
                 let showing = monitors.reduce(CGFloat(0)) { sum, monitor in

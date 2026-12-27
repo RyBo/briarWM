@@ -60,7 +60,7 @@ extension WindowManager {
         let byMode = Set(allTrees.flatMap { $0.workspaceFloat?.floated ?? [] })
         let floats = registry.floating.subtracting(byMode).compactMap(winToCG) + Array(savedFloats)
         guard !snapshots.isEmpty || !floats.isEmpty else { return }
-        LayoutStore.save(LayoutSnapshot(savedAt: Date(), bootTime: bootTime, trees: snapshots, floating: floats.sorted(),
+        LayoutStore.save(LayoutSnapshot(savedAt: Date(), bootTime: bootTime, session: LayoutStore.currentSession(), trees: snapshots, floating: floats.sorted(),
                                         workspaces: ownWorkspaces ? workspaceSnapshot() : nil))
     }
 
@@ -75,8 +75,9 @@ extension WindowManager {
         // A snapshot from before the last reboot can't be matched — window-server ids are
         // recycled per boot. `kern.boottime` shifts a little on NTP slews, so allow 5 minutes.
         guard let boot = LayoutStore.currentBootTime(),
-              abs(snap.bootTime.timeIntervalSince(boot)) <= 300 else {
-            Log.logger.debug("layout snapshot from a different boot — ignoring")
+              abs(snap.bootTime.timeIntervalSince(boot)) <= 300,
+              snap.session == nil || snap.session == LayoutStore.currentSession() else {
+            Log.logger.debug("layout snapshot from an earlier boot or login, ignoring")
             return
         }
         // Shapes saved with the other `workspaces` setting are about desktops that don't exist here.

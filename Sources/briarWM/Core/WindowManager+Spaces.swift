@@ -27,9 +27,12 @@ extension WindowManager {
             return
         }
         let snapshot = spaces.onscreenWindows()
-        // A held-back reap needs its second look even if nothing moved since.
-        if let snapshot, snapshot == lastPollSnapshot, !gate.needsAnotherLook {
+        // A held-back reap needs its second look even if nothing moved since. So does a window
+        // of an app that didn't answer when it was time to hide or show it.
+        if let snapshot, snapshot == lastPollSnapshot, !gate.needsAnotherLook, !shouldRetryHiding(snapshot.windows) {
             Log.logger.trace("poll: window server unchanged — skip reconcile")
+            // Costs nothing as long as the app in front is the one we think it is.
+            if let pid = frontmostPID(), pid != focusedID.flatMap({ registry.window(for: $0)?.pid }) { checkKeyboard() }
             return
         }
         lastPollSnapshot = snapshot
@@ -303,8 +306,9 @@ extension WindowManager {
         guard let window = registry.window(for: id) else { return nil }
         if window.isMinimized { return .minimized }
         if apps[window.pid]?.isHidden ?? false { return .hiddenApp }
-        if window.isFullscreen || isOnFullscreenSpace(id) { return .fullscreen }
-        return ownWorkspaces && spaces.isAvailable ? whereabouts(of: id, in: spaces.displayLayout()) : nil
+        if window.isFullscreen { return .fullscreen }
+        if ownWorkspaces { return spaces.isAvailable ? whereabouts(of: id, in: spaces.displayLayout()) : nil }
+        return isOnFullscreenSpace(id) ? .fullscreen : nil
     }
 
     /// The window can stop calling itself fullscreen before its desktop is gone.

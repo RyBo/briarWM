@@ -31,8 +31,17 @@ final class AXApplication {
         AXClient.elements(element, kAXWindowsAttribute as String)
     }
 
-    func focusedWindow() -> AXUIElement? {
-        AXClient.element(element, kAXFocusedWindowAttribute as String)
+    func focusedWindow() -> AXUIElement? { Self.focusedWindow(of: element) }
+
+    static func focusedWindow(of app: AXUIElement) -> AXUIElement? {
+        guard var window = AXClient.element(app, kAXFocusedWindowAttribute as String) else { return nil }
+        // A sheet belongs to the window it hangs from, and can have a sheet of its own.
+        for _ in 0..<3 {
+            guard AXClient.string(window, kAXRoleAttribute as String) == (kAXSheetRole as String),
+                  let parent = AXClient.element(window, kAXParentAttribute as String) else { break }
+            window = parent
+        }
+        return window
     }
 
     var isHidden: Bool { AXClient.bool(element, kAXHiddenAttribute as String) ?? false }

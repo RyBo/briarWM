@@ -25,6 +25,9 @@ struct WorkspaceState {
     /// Until then macOS may still be picking a window to replace one that just went away.
     var quietUntil = Date.distantPast
     var cancelFollow: (() -> Void)?
+    /// When to look again for a window that isn't where it should be, and the wait after that.
+    var retryHiding = Date.distantPast
+    var retryDelay: TimeInterval = 0
 }
 
 /// A workspace as the menu shows it.
@@ -132,8 +135,10 @@ extension WindowManager {
 
     /// Show a workspace on the monitor it lives on, or open it on the one in use, and move the
     /// keyboard there.
-    func showWorkspace(_ space: SpaceID, focusing wanted: WinID? = nil) {
-        ws.cancelFollow?()
+    ///
+    /// `guided` if macOS is on its way to the right desktop by itself.
+    func showWorkspace(_ space: SpaceID, focusing wanted: WinID? = nil, guided: Bool = false) {
+        stopFollowing()
         let tree = trees[space] ?? openWorkspace(space, on: focusedDisplay())
         let display = tree.display
         if activeSpace[display] != space {
@@ -141,7 +146,7 @@ extension WindowManager {
             noteVisibleFloats()                  // they come back where they are now
             setShowing(space, on: display)
         }
-        if fullscreenDisplays.contains(display) { leaveFullscreen(on: display) }
+        if fullscreenDisplays.contains(display), !guided { leaveFullscreen(on: display) }
         // Bring its windows in and in front before the others leave, so the desktop picture
         // doesn't flash in between.
         retile(tree)
@@ -266,39 +271,61 @@ extension WindowManager {
     /// Cmd+Tab, the Dock or a link brought up a window whose workspace isn't showing, so go
     /// there, as macOS does with its desktops. But when the window in use closes, macOS picks
     /// another by itself, maybe a hidden one, and then the user should stay. The two look the
-    /// same at first, so check a moment later.
-    func followFocus(to id: WinID) {
-        ws.cancelFollow?()
+    /// same at first, so check a moment later. Within one app it takes longer to tell.
+    ///
+    /// `late`: we asked for this ourselves and then for something else, so stay as well.
+    func followFocus(to id: WinID, late: Bool = false) {
+        stopFollowing()
         let left = focusedID
-        ws.cancelFollow = after(0.05) { [weak self] in self?.finishFollow(to: id, from: left) }
+        let sameApp = left.flatMap { registry.window(for: $0)?.pid } == registry.window(for: id)?.pid
+        ws.cancelFollow = after(sameApp ? 0.2 : 0.05) { [weak self] in self?.finishFollow(to: id, from: left, late: late) }
     }
 
-    private func finishFollow(to id: WinID, from left: WinID?) {
+    private func stopFollowing() {
+        ws.cancelFollow?()
         ws.cancelFollow = nil
-        guard settling == nil, gate.allowsReconcile, !registry.isAway(id), !isVisible(id),
+    }
+
+    private func finishFollow(to id: WinID, from left: WinID?, late: Bool) {
+        ws.cancelFollow = nil
+        // With a focus change of ours on its way, `checkArrival` sorts it out.
+        guard settling == nil, gate.allowsReconcile, focusInFlight == nil, !registry.isAway(id), !isVisible(id),
               liveFocusedWindow().flatMap({ registry.id(for: $0.element) }) == id,
               let home = homeWorkspace(of: id) else { return }
-        if let flight = focusInFlight, flight.id != id, now() < flight.until { return }
         let leftClosed = left.map { !isStillOpen($0) } ?? false
-        Log.logger.debug("focus went to hidden \(id): \(leftClosed || now() < ws.quietUntil ? "stay" : "follow")")
-        if leftClosed || now() < ws.quietUntil {
+        let stay = late || leftClosed || now() < ws.quietUntil
+        Log.logger.debug("focus went to hidden \(id): \(stay ? "stay" : "follow")")
+        if stay {
             if let here = activeSpace[focusedDisplay()] { focusWorkspace(here, except: leftClosed ? left : nil) }
-        } else {
-            showWorkspace(home, focusing: id)
+            focusInFlight?.left.insert(id)
+            return
         }
+        // If a fullscreen window is in the way, macOS already leaves it to show this window. But
+        // it only knows about that if the window is on the same monitor.
+        let guided = isOnDesktop(of: home, id)
+        if !isShowing(home) || !guided { showWorkspace(home, focusing: id, guided: guided) }
+    }
+
+    /// Whether a hidden window waits on the monitor its workspace is on, and not on another.
+    private func isOnDesktop(of home: SpaceID, _ id: WinID) -> Bool {
+        guard let display = trees[home]?.display, let entry = displayLayoutEntry(for: display),
+              let wid = serverID(of: id) else { return false }
+        let on = spaces.spaceIDs(for: wid)
+        return entry.spaces.contains { on.contains($0.id) }
     }
 
     /// If what the user types goes to a hidden window, sort that out. Catches whatever the
     /// notifications missed.
     func checkKeyboard() {
-        guard ws.cancelFollow == nil, let live = liveFocusedWindow(), let id = registry.id(for: live.element),
+        guard ownWorkspaces, ws.cancelFollow == nil, focusInFlight == nil, let live = liveFocusedWindow(), let id = registry.id(for: live.element),
               !registry.isAway(id), !isVisible(id) else { return }
         followFocus(to: id)
     }
 
     private func isStillOpen(_ id: WinID) -> Bool {
         guard let window = registry.window(for: id), !registry.isAway(id) else { return false }
-        if let shown = spaces.onscreenWindows(), let wid = serverID(of: id) { return shown.windows[wid] != nil }
+        // The list can still have one that is gone, and an app one that is on its way out.
+        if let shown = spaces.onscreenWindows(), let wid = serverID(of: id), shown.windows[wid] == nil { return false }
         return window.exists
     }
 
@@ -308,19 +335,51 @@ extension WindowManager {
     func syncVisibility(hide: Bool = true) {
         guard ownWorkspaces, settling == nil, gate.allowsReconcile else { return }
         let showing = Set(activeSpace.values)
+        // Asking an app that hangs takes a second, so don't do it for each of its windows.
+        var silent: Set<pid_t> = []
+        func hideUnlessSilent(_ id: WinID) {
+            guard let pid = registry.window(for: id)?.pid, !silent.contains(pid) else { return }
+            if !conceal(id) { silent.insert(pid) }
+        }
         for id in registry.allIDs where !registry.isAway(id) {
             guard let home = homeWorkspace(of: id) else { continue }
             if isCovered(home) {
                 // Those behind the fullscreen window can stay. One that came from another
                 // monitor would still be in view there.
-                if ws.hidden[id] == nil, isOnAnotherMonitor(id, than: home) { conceal(id) }
+                if ws.hidden[id] == nil, isOnAnotherMonitor(id, than: home) { hideUnlessSilent(id) }
             } else if showing.contains(home) {
-                guard ws.hidden.removeValue(forKey: id) != nil else { continue }
-                if registry.isFloating(id) { placeFloat(id) }           // tiles are placed by `retile`
+                let wasHidden = ws.hidden.removeValue(forKey: id) != nil
+                // Tiles are placed by `retile`.
+                if registry.isFloating(id), wasHidden || isListedInSight(id) == false { placeFloat(id) }
             } else if hide, ws.hidden[id] == nil || passOnscreen != nil {   // checking costs nothing then
-                conceal(id)
+                hideUnlessSilent(id)
             }
         }
+    }
+
+    /// Going by the list of windows on screen, if this pass has one with the window in it.
+    private func isListedInSight(_ id: WinID) -> Bool? {
+        serverID(of: id).flatMap { passOnscreen?[$0] }.map { !Geometry.isOutOfSight($0, monitors: screens.framesAX) }
+    }
+
+    /// Whether some window is in view that shouldn't be or the other way round, because its app
+    /// didn't listen. Says so less and less often, as the app may never do.
+    func shouldRetryHiding(_ onscreen: [WindowServerID: CGRect]) -> Bool {
+        guard ownWorkspaces else { return false }
+        let monitors = screens.framesAX
+        let astray = registry.allIDs.contains { id in
+            guard !registry.isAway(id), let home = homeWorkspace(of: id), !isCovered(home),
+                  let frame = serverID(of: id).flatMap({ onscreen[$0] }) else { return false }
+            return isShowing(home) == Geometry.isOutOfSight(frame, monitors: monitors)
+        }
+        guard astray else {
+            ws.retryDelay = 0
+            return false
+        }
+        guard now() >= ws.retryHiding else { return false }
+        ws.retryDelay = min(max(ws.retryDelay * 2, 1), 30)
+        ws.retryHiding = now().addingTimeInterval(ws.retryDelay)
+        return true
     }
 
     private func isOnAnotherMonitor(_ id: WinID, than home: SpaceID) -> Bool {
@@ -329,26 +388,29 @@ extension WindowManager {
         return registry.window(for: id).map(displayForWindow) != trees[home]?.display
     }
 
-    /// Move a window out of sight, unless it already is.
-    func conceal(_ id: WinID) {
+    /// Move a window out of sight, unless it already is. False if its app doesn't answer.
+    @discardableResult
+    func conceal(_ id: WinID) -> Bool {
         let monitors = screens.framesAX
         // The window list says where it is for free. Ask the app only when that looks wrong,
         // since the list can be older than our own last move.
         if ws.hidden[id] != nil, let seen = serverID(of: id).flatMap({ passOnscreen?[$0] }),
            Geometry.isOutOfSight(seen, monitors: monitors) {
             ws.hidden[id] = seen
-            return
+            return true
         }
-        guard let frame = registry.window(for: id)?.frame,
-              let display = homeWorkspace(of: id).flatMap({ trees[$0]?.display }),
-              let home = screens.screen(for: uncovered(display)) else { return }
+        guard let frame = registry.window(for: id)?.frame else { return false }
+        guard let display = homeWorkspace(of: id).flatMap({ trees[$0]?.display }),
+              let home = screens.screen(for: uncovered(display)) else { return true }
         ws.hidden[id] = frame
-        if Geometry.isOutOfSight(frame, monitors: monitors) { return }
+        if Geometry.isOutOfSight(frame, monitors: monitors) { return true }
         if registry.isFloating(id), floatFrames[id] == nil { floatFrames[id] = frame }
         Log.logger.debug("hide \(id)")
-        let spot = Geometry.hidingSpot(for: frame.size, home: screens.frameAX(of: home), monitors: monitors)
+        let covered = screens.screens.filter { fullscreenDisplays.contains($0.displayID) }.map(screens.frameAX(of:))
+        let spot = Geometry.hidingSpot(for: frame.size, home: screens.frameAX(of: home), monitors: monitors, avoiding: covered)
         ws.hidden[id] = CGRect(origin: spot, size: frame.size)
         place(id, at: CGRect(origin: spot, size: frame.size), from: frame)
+        return true
     }
 
     /// `display`, or another one while a fullscreen window takes it up: a window moved there would
@@ -373,7 +435,8 @@ extension WindowManager {
     private func onScreen(_ frame: CGRect, display: DisplayID) -> CGRect {
         guard let screen = screens.screen(for: display) else { return frame }
         let part = screens.frameAX(of: screen).intersection(frame)
-        if !part.isNull, part.width >= 60, part.height >= 40, screens.displayForAXRect(frame) == display { return frame }
+        if !part.isNull, part.width >= min(60, frame.width), part.height >= min(40, frame.height),
+           screens.displayForAXRect(frame) == display { return frame }
         let area = screens.tilingAreaAX(for: screen, outerGap: 0)
         return CGRect(x: max(area.minX, area.midX - frame.width / 2).rounded(),
                       y: max(area.minY, area.midY - frame.height / 2).rounded(),
@@ -382,7 +445,7 @@ extension WindowManager {
 
     /// Put every hidden window back on screen before briarWM quits.
     func showAllWindows() {
-        ws.cancelFollow?()
+        stopFollowing()
         guard ownWorkspaces, let main = screens.screens.first else { return }
         // Minimized ones too, and those on another macOS desktop.
         for id in registry.allIDs {
@@ -461,6 +524,8 @@ extension WindowManager {
         guard let wid = serverID(of: id), case let on = spaces.spaceIDs(for: wid), on.count == 1 else { return nil }
         for entry in layout {
             guard let desktop = entry.spaces.first(where: { $0.id == on[0] }) else { continue }
+            // We may have parked it on another monitor. What that one shows says nothing about it.
+            if ws.hidden[id] != nil, homeWorkspace(of: id).flatMap({ trees[$0]?.display }) != entry.displayID { return nil }
             if desktop.type == SpaceInfo.fullscreenType { return .fullscreen }
             // Behind a fullscreen window the desktop hasn't gone anywhere.
             let present = entry.currentIsUserSpace ? entry.currentSpace : ws.desktops[entry.displayUUID]

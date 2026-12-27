@@ -113,8 +113,10 @@ final class WindowManager: AXEventSink {
     /// Displays showing a native-fullscreen Space. `activeSpace` keeps the desktop behind it, so
     /// this is what stops that hidden desktop from counting as visible.
     var fullscreenDisplays: Set<DisplayID> = []
-    /// Set while macOS is still carrying out a `focus(windowID:)`. See `currentFocus()`.
-    var focusInFlight: (id: WinID, until: Date)?
+    /// Set until macOS has carried out our last focus change. See `FocusFlight`.
+    var focusInFlight: FocusFlight?
+    /// Focus changes we asked for and then replaced with another. macOS may still get to them.
+    var overtaken: [(id: WinID?, until: Date)] = []
     /// Where each floating window was last seen. A closed window can't be asked any more, and
     /// this is how the next tab of a floating tab group is recognised.
     var floatFrames: [WinID: CGRect] = [:]
@@ -693,7 +695,7 @@ final class WindowManager: AXEventSink {
         let wasFocused = focusedID == id
         // A native tab close where a sibling is promoted to front: keep the tile (or the
         // float), show the sibling (rebind) instead of collapsing the layout.
-        if treeContaining(id).map(isActive) ?? registry.isFloating(id),
+        if ws.hidden[id] != nil || (treeContaining(id).map(isActive) ?? registry.isFloating(id)),
            let promoted = promotedTabSibling(forClosing: id, pid: pid) {
             registry.rebind(id, to: promoted, pid: pid)
             apps[pid]?.observe(window: promoted)
@@ -742,6 +744,7 @@ final class WindowManager: AXEventSink {
     /// unnoticed. The poll looks after the others, and asking every app here made each Cmd+Tab
     /// as expensive as a full pass.
     func appCameToFront(pid: pid_t, isRegular: Bool) {
+        if pid == getpid() { return keyboardIsOurs() }
         // A menu-bar app that opened a real window was not worth tracking when it launched.
         if apps[pid] == nil, isRegular { addApp(pid: pid) }
         if config.layout.spacePollInterval > 0 { reconcile(app: pid) } else { reconcileSpaces() }
@@ -765,10 +768,9 @@ final class WindowManager: AXEventSink {
             return
         }
         if let id = registry.id(for: focused) {
-            // While our own focus change is landing, the old window can still report in.
-            if let flight = focusInFlight, flight.id != id, now() < flight.until { return }
+            guard let whose = whoseFocusChange(id) else { return }
             // On another macOS desktop: macOS is about to switch to it, and that repairs the focus.
-            if isVisible(id) { setFocused(id) } else if ownWorkspaces { followFocus(to: id) }
+            if isVisible(id) { setFocused(id) } else if ownWorkspaces { followFocus(to: id, late: whose == .ours) }
             return
         }
         guard manageTabs else { return }

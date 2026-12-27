@@ -22,7 +22,10 @@ import Testing
             let homes = wm.allTrees.filter { $0.contains(id) }.count
             let expected = wm.registry.isFloating(id) || wm.registry.isAway(id) ? 0 : 1
             if homes != expected { out.append("\(id) is in \(homes) trees, expected \(expected)") }
-            let elsewhere = wm.ownWorkspaces && !mac.monitors.contains { $0.desktop == w.space }
+            // Hidden windows can wait on another monitor, whose desktops don't matter then.
+            let home = wm.homeWorkspace(of: id).flatMap { wm.trees[$0]?.display }
+            let parked = wm.ws.hidden[id] != nil && mac.monitors.contains { $0.id != home && $0.spaces.contains { $0.id == w.space } }
+            let elsewhere = wm.ownWorkspaces && !parked && !mac.monitors.contains { $0.desktop == w.space }
             let outOfSight = w.minimized || w.app.hidden || w.fullscreen || elsewhere
             if outOfSight != wm.registry.isAway(id) { out.append("\(id) away=\(!outOfSight) but it is \(outOfSight ? "out of" : "in") sight") }
         }
@@ -96,6 +99,11 @@ import Testing
                 var wm = first
                 var log: [String] = []
                 var unplugged: [FakeMac.Monitor] = []
+                // On half of them macOS takes a moment to carry out a focus change, and the next
+                // key can come before that.
+                var delays = SeededRNG(seed: seed &* 31)
+                let slow = seed % 2 == 0
+                if slow { mac.focusDelay = { Double.random(in: 0...0.3, using: &delays) } }
                 for _ in 0..<60 {
                     if rng.chance(0.02) {
                         let crashed = rng.chance(0.5)
@@ -107,7 +115,21 @@ import Testing
                         log.append(Self.step(mac, wm, &rng))
                     }
                     mac.pump(wm)
-                    mac.advance(0.5, wm)
+                    if slow {
+                        if rng.chance(0.5) {
+                            mac.advance(Double.random(in: 0...0.3, using: &rng), wm)
+                            continue
+                        }
+                        mac.advance(3, wm)
+                        let shown = wm.activeSpace
+                        mac.advance(1, wm)
+                        if wm.activeSpace != shown {
+                            Issue.record("seed \(seed): workspaces keep changing by themselves\n\(log.joined(separator: "\n"))")
+                            return
+                        }
+                    } else {
+                        mac.advance(0.5, wm)
+                    }
                     if Fuzz.only != nil {
                         print("# \(mode) \(log.last!)")
                         print(Self.describe(mac, wm).map { "# \(mode)     \($0)" }.joined(separator: "\n"))
@@ -118,6 +140,7 @@ import Testing
                         return
                     }
                 }
+                mac.advance(3, wm)
                 // With nothing going on, another pass must leave every window alone. Two first,
                 // because a window that refuses its size is asked twice.
                 for _ in 0..<2 {

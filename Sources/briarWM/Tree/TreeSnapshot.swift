@@ -10,6 +10,8 @@ typealias WindowServerID = UInt32
 struct LayoutSnapshot: Codable {
     var savedAt: Date
     var bootTime: Date              // kern.boottime at save; mismatch on load ⇒ stale
+    /// The login session. Window ids start over with each. Optional like the fields below.
+    var session: UInt32?
     var trees: [TreeSnapshot]
     /// Windows that were floating. Optional so files from before this field still load.
     var floating: [WindowServerID]?

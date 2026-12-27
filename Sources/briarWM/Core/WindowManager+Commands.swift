@@ -77,6 +77,8 @@ extension WindowManager {
         insert(fid, into: target)
         focusedID = fid
         lastFocusedDisplay = target.display
+        ws.lastFocus[target.space] = fid
+        noteCurrentWorkspace()
         retile(tree)
         retile(target)
     }
