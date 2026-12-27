@@ -86,6 +86,12 @@ final class WindowManager: AXEventSink {
     var keymap: Keymap
     var currentMode = Keymap.defaultMode
     var focusedID: WinID?
+    /// The display the user last worked on. Outlives `focusedID`, which goes nil on an empty
+    /// desktop, so commands and focus recovery stay on that monitor instead of picking another.
+    var lastFocusedDisplay: DisplayID?
+    /// Displays showing a native-fullscreen Space. `activeSpace` keeps the desktop behind it, so
+    /// this is what stops that hidden desktop from counting as visible.
+    var fullscreenDisplays: Set<DisplayID> = []
     var zoomedID: WinID?
     var router: CommandRouter!
 
@@ -187,12 +193,13 @@ final class WindowManager: AXEventSink {
         axApp.stop()
         apps.removeValue(forKey: pid)
         let tiled = allTrees.flatMap { $0.windowIDs }.filter { registry.window(for: $0)?.pid == pid }
-        let floated = registry.floating.filter { registry.window(for: $0)?.pid == pid }
+        // Windows in no tree must not leak either.
+        let untiled = registry.floating.union(registry.minimized).filter { registry.window(for: $0)?.pid == pid }
         var changed: Set<SpaceID> = []
         for id in tiled {
             if let tree = forget(id) { changed.insert(tree.space) }
         }
-        floated.forEach { forget($0) }                             // floating windows must not leak either
+        untiled.forEach { forget($0) }
         retile(dirty: changed)                                     // only active trees apply frames
     }
 
@@ -228,14 +235,18 @@ final class WindowManager: AXEventSink {
             if focus { focusedID = id }
             return
         }
-        let focusedFrame = insertionHint(for: tree) ?? window.frame
-        tree.insert(id, focusedFrame: focusedFrame,
-                    insertAt: InsertAt(rawValue: config.layout.insertAt) ?? .after,
-                    autoSplit: autoSplit,
-                    ratio: config.layout.defaultRatio)
+        insert(id, into: tree, fallbackFrame: window.frame)
         if focus { focusedID = id }
         Log.logger.debug("tile \(id) \(window.title ?? "?") on display \(display) space \(space)")
         if doRetile { retile(tree) }
+    }
+
+    /// Add `id` to `tree` next to its focused window, following the config's placement rules.
+    /// Every single-window insert goes through here so none of them forgets a rule.
+    func insert(_ id: WinID, into tree: BSPTree, fallbackFrame: CGRect? = nil) {
+        tree.insert(id, focusedFrame: insertionHint(for: tree) ?? fallbackFrame,
+                    insertAt: InsertAt(rawValue: config.layout.insertAt) ?? .after,
+                    autoSplit: autoSplit, ratio: config.layout.defaultRatio)
     }
 
     /// A window arriving while `tree` is in workspace-float mode floats too and joins the set
@@ -339,9 +350,12 @@ final class WindowManager: AXEventSink {
 
     /// Per-display pseudo-Space used when Space queries are unavailable: stable, unique,
     /// and always treated as active → identical to the old one-tree-per-display behavior.
-    func pseudoSpace(_ display: DisplayID) -> SpaceID { SpaceID(display) }
+    /// The high bit keeps it apart from real Spaces, which are numbered from 1 like displays.
+    func pseudoSpace(_ display: DisplayID) -> SpaceID { 1 << 62 | SpaceID(display) }
 
-    func isActive(_ tree: BSPTree) -> Bool { activeSpace[tree.display] == tree.space }
+    func isActive(_ tree: BSPTree) -> Bool {
+        activeSpace[tree.display] == tree.space && !fullscreenDisplays.contains(tree.display)
+    }
 
     /// Every non-floating window on a visible desktop, paired with its tree — what tab
     /// reconciliation and focus/move targeting iterate.
@@ -390,10 +404,10 @@ final class WindowManager: AXEventSink {
         return nil
     }
 
-    /// The display of the focused window, falling back to the first display (id 0 if none).
-    /// The default target for desktop-switch commands with nothing focused.
+    /// The display the user is working on: the focused window's, else the last one that had
+    /// focus, else the first (id 0 if none). The target for desktop-switch commands.
     func focusedDisplay() -> DisplayID {
-        focusedID.flatMap { treeContaining($0)?.display } ?? screens.displayIDs.first ?? 0
+        focusedID.flatMap { treeContaining($0)?.display } ?? lastFocusedDisplay ?? screens.displayIDs.first ?? 0
     }
 
     /// The frame to seed a newly-inserted leaf's split from: the tree's focused window's
@@ -469,8 +483,7 @@ final class WindowManager: AXEventSink {
               // Only user-driven creation relocates — a background app's window stays put.
               NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
         detach(id, from: src)
-        anchor.insert(id, focusedFrame: insertionHint(for: anchor),
-                      autoSplit: autoSplit, ratio: config.layout.defaultRatio)
+        insert(id, into: anchor)
         retile(src)
         retile(anchor)
         Log.logger.debug("relocate new window \(id) to focused workspace (display \(anchor.display) space \(anchor.space))")
@@ -578,7 +591,11 @@ final class WindowManager: AXEventSink {
     func repairFocusCache(moveFocus: Bool) {
         if let fid = focusedID, let tree = treeContaining(fid), isActive(tree) { return }
         if focusedFloat() != nil { return }   // a float is in no tree, but its focus is just as valid
-        guard let (id, tree) = preferredActiveFocus() else { return }
+        guard let (id, tree) = preferredActiveFocus() else {
+            // Nothing to focus here, e.g. an empty desktop. Don't keep naming a hidden window.
+            focusedID = nil
+            return
+        }
         Log.logger.debug("focus repair: \(String(describing: focusedID)) → \(id) on display \(tree.display) space \(tree.space) [moveFocus=\(moveFocus)]")
         if moveFocus { focus(windowID: id) } else { setFocused(id) }
     }
@@ -589,6 +606,7 @@ final class WindowManager: AXEventSink {
         focusedID = id
         let tree = treeContaining(id)
         tree?.focused = id
+        if changed, let display = tree?.display ?? displayForID(id) { lastFocusedDisplay = display }
         // Focusing another tile on a zoomed desktop ends the zoom. Otherwise the next retile
         // raises the zoomed window again and the keyboard goes to a window nobody can see.
         if let zoomed = zoomedID, zoomed != id, let tree, tree.contains(zoomed) {
@@ -642,43 +660,44 @@ final class WindowManager: AXEventSink {
     /// focus switch); position-only follows (retile/resize/Space change) pass `pulse: false`.
     func notifyFocusOverlay(pulse: Bool) { onFocusOverlayUpdate?(focusOverlayFrame(), pulse) }
 
+    /// The frontmost app's focused window, if it is a visible tile.
+    private func liveFocusedTile() -> (WinID, BSPTree)? {
+        guard let element = liveFocusedWindow()?.element, let id = registry.id(for: element),
+              let tree = treeContaining(id), isActive(tree) else { return nil }
+        return (id, tree)
+    }
+
     /// The window a focus recovery should land on, chosen deterministically: the frontmost
     /// app's AX-focused window if it's tiled on an active tree (what the user is really
-    /// looking at), else the active focus-remembering tree with the lowest `(display, space)`.
-    /// Deterministic ordering matters because `trees` is a Dictionary — `first(where:)` would
-    /// otherwise pick an arbitrary display.
+    /// looking at), else the remembered window on the display the user was working on. Never
+    /// one on another monitor: switching to an empty desktop must not send focus elsewhere.
+    /// Before anything has had focus, the lowest `(display, space)` wins, since `trees` is a
+    /// Dictionary and `first(where:)` would pick an arbitrary one.
     func preferredActiveFocus() -> (WinID, BSPTree)? {
-        if let app = NSWorkspace.shared.frontmostApplication,
-           let element = apps[app.processIdentifier]?.focusedWindow(),
-           let id = registry.id(for: element),
-           let tree = treeContaining(id), isActive(tree) {
-            return (id, tree)
-        }
+        if let live = liveFocusedTile() { return live }
+        let home = lastFocusedDisplay.flatMap { activeSpace[$0] == nil ? nil : $0 }
         let candidates = trees.values
-            .filter { isActive($0) && $0.focused != nil }
+            .filter { isActive($0) && $0.focused != nil && (home == nil || $0.display == home) }
             .sorted { ($0.display, $0.space) < ($1.display, $1.space) }
         if let tree = candidates.first, let id = tree.focused { return (id, tree) }
         return nil
     }
 
-    /// The (window, tree) a "focused" command should act on, guaranteed to be on a visible
-    /// Space. `focusedID` is a cache fed by AX focus events, which fire unreliably across
-    /// desktop switches — so when it points at a hidden tree we re-derive focus from the
-    /// active Space instead of silently editing the wrong desktop. Self-heals the cache.
+    /// The (window, tree) a tile command should act on: the focused window, and only if it is
+    /// a tile on a visible desktop. `focusedID` is a cache fed by AX focus events, which fire
+    /// unreliably across desktop switches, so when it names anything else ask macOS once.
     ///
-    /// nil while a floating window has focus: it has no tile to act on, and guessing the
-    /// desktop's last tiled window would zoom, resize or send away a window the user isn't in.
+    /// Never falls back to some other tile. With a float, a fullscreen window or an empty
+    /// desktop in front, guessing would zoom, resize or send away a window the user isn't
+    /// looking at. nil means the command does nothing.
     func activeTarget() -> (WinID, BSPTree)? {
+        refreshActiveSpaces()                                    // a switch may not have been announced yet
         if let fid = focusedID, let tree = treeContaining(fid), isActive(tree) {
             return (fid, tree)                                   // cache valid & visible
         }
-        if focusedFloat() != nil { return nil }
-        refreshActiveSpaces()
-        if let (id, tree) = preferredActiveFocus() {
-            setFocused(id)                                       // self-heal the cache
-            return (id, tree)
-        }
-        return nil
+        guard focusedFloat() == nil, let (id, tree) = liveFocusedTile() else { return nil }
+        setFocused(id)                                           // self-heal the cache
+        return (id, tree)
     }
 
     /// The focused window when it is a float the user can see, else nil.
@@ -690,7 +709,11 @@ final class WindowManager: AXEventSink {
     func isVisibleFloat(_ id: WinID) -> Bool {
         guard registry.isFloating(id), !registry.isMinimized(id),
               let window = registry.window(for: id) else { return false }
-        return floatIsOnActiveSpace(window)
+        // Hidden only if macOS says so. When its desktop can't be read, assume the user sees it:
+        // the other guess would hand its commands to a different window.
+        guard spaces.isAvailable, let wid = spaces.cgWindowID(for: window.element),
+              case let ids = spaces.spaceIDs(for: wid), ids.count == 1 else { return true }
+        return activeSpace.contains { $0.value == ids[0] && !fullscreenDisplays.contains($0.key) }
     }
 
     /// The window macOS itself says has focus right now, whether or not briarWM manages it.

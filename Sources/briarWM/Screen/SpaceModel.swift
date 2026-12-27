@@ -32,6 +32,12 @@ struct DisplaySpaces: Equatable {
     var currentIsUserSpace: Bool {
         spaces.first { $0.id == currentSpace }?.isUser ?? false
     }
+
+    /// True when a native-fullscreen window covers this display. Unlike the lock screen, the
+    /// user is really working there, so the desktop behind it must not take commands.
+    var currentIsFullscreen: Bool {
+        spaces.first { $0.id == currentSpace }?.type == 4
+    }
 }
 
 /// 1-based index into the *user* Spaces of `spaces` (skipping fullscreen/system).
