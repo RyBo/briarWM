@@ -34,6 +34,10 @@ extension WindowManager {
         let tree = treeContaining(id)
         tree?.focused = id
         if changed, let display = tree?.display ?? displayForID(id) { lastFocusedDisplay = display }
+        if ownWorkspaces, let home = homeWorkspace(of: id) {
+            ws.lastFocus[home] = id
+            noteCurrentWorkspace()
+        }
         // Focusing another tile on a zoomed desktop ends the zoom. Otherwise the next retile
         // raises the zoomed window again and the keyboard goes to a window nobody can see.
         if let tree, let zoomed = tree.zoomed, zoomed != id {
@@ -60,7 +64,7 @@ extension WindowManager {
         let ax: CGRect
         if registry.isFloating(id) {
             guard let window = registry.window(for: id), !registry.isAway(id),
-                  !window.isFullscreen, floatIsOnActiveSpace(window),
+                  !window.isFullscreen, ownWorkspaces ? isVisibleFloat(id) : floatIsOnActiveSpace(window),
                   let frame = window.frame else { return nil }
             ax = frame
         } else {
@@ -107,7 +111,7 @@ extension WindowManager {
     /// can seed from it before the first push.
     func currentStickyState() -> StickyState {
         StickyState(zoomed: trees.values.contains { isActive($0) && $0.zoomed != nil },
-                    focusedFloating: focusedFloat() != nil,
+                    focusedFloating: focusedFloat().map { !registry.untileable.contains($0) } ?? false,
                     workspaceFloating: trees.values.contains { isActive($0) && $0.workspaceFloat != nil })
     }
 
@@ -185,6 +189,10 @@ extension WindowManager {
     func isVisibleFloat(_ id: WinID) -> Bool {
         guard registry.isFloating(id), !registry.isAway(id),
               let window = registry.window(for: id) else { return false }
+        if ownWorkspaces {
+            guard let home = homeWorkspace(of: id) else { return true }      // on all of them
+            return activeSpace.contains { $0.value == home && !fullscreenDisplays.contains($0.key) }
+        }
         // Hidden only if macOS says so. When its desktop can't be read, assume the user sees it:
         // the other guess would hand its commands to a different window.
         guard spaces.isAvailable, let wid = serverID(of: id),
@@ -209,6 +217,15 @@ extension WindowManager {
     /// the same app and otherwise leaves the keyboard with nobody, so pass it to the window
     /// that took over the space.
     func handOffFocus(from pid: pid_t, in tree: BSPTree) {
+        if ownWorkspaces, isActive(tree) {
+            ws.quietUntil = now().addingTimeInterval(0.4)
+            // macOS doesn't know about our workspaces and may have picked a hidden window.
+            if let live = liveFocusedWindow(), let id = registry.id(for: live.element),
+               !registry.isAway(id), !isVisible(id) {
+                focusWorkspace(tree.space)
+                return
+            }
+        }
         guard isActive(tree), let heir = tree.focused else { return }
         if apps[pid] != nil {
             guard frontmostPID() == pid else { return }          // the user is already somewhere else
@@ -226,6 +243,7 @@ extension WindowManager {
         focusedID = nil
         lastFocusedDisplay = display
         focusInFlight = nil
+        noteCurrentWorkspace()
         spaces.focusSelf()
         notifyFocusOverlay(pulse: false)
     }

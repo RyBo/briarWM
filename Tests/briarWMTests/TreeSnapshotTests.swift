@@ -82,4 +82,19 @@ import Foundation
         let rebuilt = TreeSnapshotCodec.rebuild(dt.root!, resolve: winID)!
         #expect(rebuilt.describe() == threeWindowTree().describe())
     }
+
+    @Test func workspacesRoundTripAndMayBeMissing() throws {
+        var snapshot = LayoutSnapshot(savedAt: Date(timeIntervalSince1970: 1_000_000),
+                                      bootTime: Date(timeIntervalSince1970: 999_000), trees: [])
+        #expect(try JSONDecoder().decode(LayoutSnapshot.self, from: JSONEncoder().encode(snapshot)).workspaces == nil)
+        let frame = CGRect(x: 1, y: 2, width: 3, height: 4)
+        snapshot.workspaces = WorkspaceSnapshot(places: [.init(space: WindowManager.workspace(2), monitor: "A", showing: true)],
+                                                floats: [.init(window: 9, space: WindowManager.workspace(2), frame: frame)],
+                                                current: WindowManager.workspace(2))
+        let back = try JSONDecoder().decode(LayoutSnapshot.self, from: JSONEncoder().encode(snapshot)).workspaces
+        #expect(back?.places.first.map { [$0.monitor, "\($0.showing)"] } == ["A", "true"])
+        #expect(back?.places.first.flatMap { WindowManager.workspaceNumber($0.space) } == 2)
+        #expect(back?.floats.first?.frame == frame)
+        #expect(back?.current == WindowManager.workspace(2))
+    }
 }

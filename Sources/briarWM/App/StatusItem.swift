@@ -1,7 +1,7 @@
 import AppKit
 
-/// Menu-bar presence: shows the active mode and config errors, and holds the few commands
-/// that need no keyboard.
+/// Menu-bar presence: shows the workspace in use, the active mode and config errors, and holds
+/// the few commands that need no keyboard.
 final class StatusItemController: NSObject, NSMenuDelegate {
     private let item: NSStatusItem
     private unowned let manager: WindowManager
@@ -10,6 +10,9 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     private var mode: String?
     private var configError: String?
     private var sticky = StickyState()
+    private var workspace: Int?
+    /// The workspace items and the line under them, made anew each time the menu opens.
+    private var workspaceItems: [NSMenuItem] = []
 
     init(manager: WindowManager) {
         self.manager = manager
@@ -50,9 +53,14 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             self?.sticky = state
             self?.refresh()
         }
+        manager.onWorkspaceChanged = { [weak self] number in
+            self?.workspace = number
+            self?.refresh()
+        }
         // Seed from the current state: this controller is built after `manager.start()`, so a
         // launch-time push (e.g. a persisted workspace-float restore) fired into a nil closure.
         sticky = manager.currentStickyState()
+        workspace = manager.currentWorkspaceNumber
         refresh()
     }
 
@@ -69,13 +77,26 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     /// The login item can be changed in System Settings, so read it each time the menu opens.
     func menuNeedsUpdate(_ menu: NSMenu) {
         loginItem.state = LoginItem.isEnabled ? .on : .off
+        workspaceItems.forEach(menu.removeItem)
+        workspaceItems = manager.workspaceList().map { entry in
+            let item = command(entry.title, #selector(goToWorkspace))
+            item.tag = entry.number
+            // A dash marks one that is showing on another monitor.
+            item.state = entry.number == workspace ? .on : entry.showing ? .mixed : .off
+            return item
+        }
+        if !workspaceItems.isEmpty { workspaceItems.append(.separator()) }
+        let top = menu.index(of: errorItem) + 2         // below the line under the errors
+        for (i, item) in workspaceItems.enumerated() { menu.insertItem(item, at: top + i) }
     }
 
     private func refresh() {
         guard let button = item.button else { return }
-        button.title = [configError == nil ? nil : "⚠︎", sticky.suffix.isEmpty ? nil : sticky.suffix, mode]
+        button.title = [workspace.map(String.init), configError == nil ? nil : "⚠︎",
+                        sticky.suffix.isEmpty ? nil : sticky.suffix, mode]
             .compactMap { $0 }.map { " \($0)" }.joined()
-        let words = [configError == nil ? nil : "config error", sticky.spoken, mode.map { "\($0) mode" }]
+        let words = [workspace.map { "workspace \($0)" }, configError == nil ? nil : "config error",
+                     sticky.spoken, mode.map { "\($0) mode" }]
             .compactMap { $0 }.joined(separator: ", ")
         button.setAccessibilityLabel(words.isEmpty ? "briarWM" : "briarWM, \(words)")
         button.toolTip = configError ?? (words.isEmpty ? nil : words)
@@ -115,6 +136,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     }
 
     @objc private func showLog() { open(Log.logFileURL) }
+    @objc private func goToWorkspace(_ item: NSMenuItem) { manager.switchToDesktop(item.tag) }
     @objc private func reload() { manager.reload() }
     @objc private func toggleLogin() { LoginItem.toggle() }
     @objc private func quit() { NSApp.terminate(nil) }

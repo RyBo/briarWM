@@ -13,6 +13,7 @@ enum AwayReason: Equatable {
     case minimized
     case hiddenApp      // Cmd+H
     case fullscreen     // native fullscreen, on a desktop of its own
+    case otherDesktop   // a macOS desktop you can't see, when briarWM runs its own workspaces
 }
 
 /// Maps stable `WinID`s to live `AXWindow`s and tracks which windows float.
@@ -26,6 +27,8 @@ final class WindowRegistry {
     /// Windows that exist but are out of sight. They stay registered so they aren't adopted a
     /// second time, and a tile keeps its place in its tree (`BSPTree.away`).
     private(set) var away: [WinID: AwayReason] = [:]
+    /// Dialogs and other windows that can't be tiled. They always float.
+    private(set) var untileable: Set<WinID> = []
 
     var allIDs: [WinID] { Array(byID.keys) }
 
@@ -65,6 +68,7 @@ final class WindowRegistry {
         byID.removeValue(forKey: id)
         serverIDs.removeValue(forKey: id)
         floating.remove(id)
+        untileable.remove(id)
         away.removeValue(forKey: id)
     }
 
@@ -81,6 +85,7 @@ final class WindowRegistry {
         if flag { floating.insert(id) } else { floating.remove(id) }
     }
     func isFloating(_ id: WinID) -> Bool { floating.contains(id) }
+    func setUntileable(_ id: WinID) { untileable.insert(id) }
 
     /// nil = the window is back.
     func setAway(_ id: WinID, _ reason: AwayReason?) { away[id] = reason }

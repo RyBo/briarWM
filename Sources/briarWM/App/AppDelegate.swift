@@ -84,6 +84,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// and idempotent, so double-flushing alongside the signal handlers is fine.
     func applicationWillTerminate(_ notification: Notification) {
         manager?.saveLayoutNow()
+        manager?.showAllWindows()
     }
 
     /// AppKit doesn't route bare SIGINT/SIGTERM through `applicationWillTerminate`, so a `make

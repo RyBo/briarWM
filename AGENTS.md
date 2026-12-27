@@ -53,7 +53,7 @@ Sources/briarWM/
   Command/   Action, CommandRouter           # Action pure (parsing); router dispatches
   Config/    Config, ConfigLoader, ConfigWatcher  # Config pure (Decodable); loader = Yams
   AX/        AXClient, AXWindow, AXApplication     # Accessibility wrappers + AXObserver
-  Core/      WindowManager (+Focus, +Commands, +Spaces, +Tabs), WindowRegistry  # the orchestrator
+  Core/      WindowManager (+Focus, +Commands, +Spaces, +Tabs, +Workspaces), WindowRegistry  # the orchestrator
   Lifecycle/ AppWatcher                            # NSWorkspace / screen notifications
   App/       AppDelegate, PermissionGate, StatusItem, LoginItem, BrandMark
   Util/      Log
@@ -75,6 +75,17 @@ Sources/briarWM/
   comes from `SpacesManager` (private, non-SIP CGS/SkyLight via `dlsym`); when it's
   unavailable everything falls back to a per-display pseudo-Space = the old behavior. Keep
   the private API surface confined to `SpacesManager`.
+- **Two kinds of desktop, one code path.** With `workspaces: own` (the default) the keys of
+  `trees` are briarWM's workspaces, `WindowManager.workspace(n)`; with `macos` they are real
+  Spaces. Only `activeSpace`, `resolveSpace` and the reconcile entry points know the
+  difference. `+Workspaces` owns everything specific to `own`: which monitor a workspace lives
+  on, which one it shows, and `syncVisibility()`, which moves the windows of the others into a
+  corner (`Geometry.hidingSpot`). Tests run in both modes unless `FakeMac.run(only:)` says
+  otherwise.
+- **Floats need a home.** A tile belongs to its tree's workspace, a float to
+  `ws.floatHome[id]`. Change floating only through `setFloating`, never on the registry.
+- **Hidden windows are the user's windows.** Whatever ends briarWM has to run
+  `showAllWindows()`, and `layout.json` must hold enough to find them after a crash.
 - **Away windows keep their place.** A minimized, hidden or native-fullscreen window stays in
   its tree as an away leaf (`BSPTree.away`) that the layout closes over. Use `windowIDs` for
   what is laid out and `allWindowIDs` for every leaf.
@@ -87,7 +98,8 @@ Sources/briarWM/
   knows nothing about dialogs, so don't aim a command with it.
 - **Test whole scenarios on `FakeMac`** (`Tests/briarWMTests/FakeMac.swift`): simulated
   monitors, apps and windows driven through the real `WindowManager`. `ManagerFuzzTests` runs
-  random sequences on it. Set `BRIARWM_FUZZ_SEEDS=400` for a longer run.
+  random sequences on it. Set `BRIARWM_FUZZ_SEEDS=400` for a longer run, or
+  `BRIARWM_FUZZ_SEED=1234` to replay one that failed, with briarWM's log.
 - **Coordinates:** everything in the tiling path is AX (top-left origin). Convert exactly
   once at the NSScreen boundary via `Geometry`.
 

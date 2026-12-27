@@ -44,7 +44,9 @@ final class FakeMac: @unchecked Sendable {
         /// Cocoa coordinates, like NSScreen.
         var frame: CGRect
         var spaces: [SpaceInfo]
-        var current: SpaceID
+        var current: SpaceID { didSet { if spaces.contains(SpaceInfo(id: current, type: 0)) { desktop = current } } }
+        /// The macOS desktop it shows, or that a fullscreen window covers.
+        var desktop: SpaceID
     }
 
     static let menuBar: CGFloat = 25
@@ -76,18 +78,27 @@ final class FakeMac: @unchecked Sendable {
             let frame = CGRect(x: CGFloat(i) * 1600, y: 0, width: 1600, height: 1000)
             monitors.append(Monitor(id: DisplayID(800_001 + i), uuid: "MONITOR-\(i)", frame: frame,
                                     spaces: [SpaceInfo(id: nextSpace, type: 0), SpaceInfo(id: nextSpace + 1, type: 0)],
-                                    current: nextSpace))
+                                    current: nextSpace, desktop: nextSpace))
         }
     }
 
     // MARK: Building a manager
 
     /// The simulated apps have no process behind them, which the manager would log for each one.
-    private static let quietLog: Void = Log.setLevel(.critical)
+    private static let quietLog: Void = Log.setLevel(Fuzz.only == nil ? .critical : .debug)
 
-    /// Run `body` with a manager that sees only this Mac.
-    static func run(monitors: Int = 1, config: Config = Config(),
+    /// Run `body` with a manager that sees only this Mac, once with briarWM's own workspaces and
+    /// once following macOS desktops, unless the test is about one of them.
+    static func run(monitors: Int = 1, config: Config = Config(), only mode: WorkspaceMode? = nil,
                     _ body: (FakeMac, WindowManager) throws -> Void) rethrows {
+        for mode in mode.map({ [$0] }) ?? [.own, .macos] {
+            var config = config
+            config.workspaces = mode.rawValue
+            try runOnce(monitors: monitors, config: config, body)
+        }
+    }
+
+    private static func runOnce(monitors: Int, config: Config, _ body: (FakeMac, WindowManager) throws -> Void) rethrows {
         _ = quietLog
         let mac = FakeMac(monitors: monitors)
         // Saved layouts go to a scratch folder, never to the real one of whoever runs the tests.
@@ -103,9 +114,13 @@ final class FakeMac: @unchecked Sendable {
         }
     }
 
-    /// Quit briarWM and start it again, as the `restart` command does.
-    func restart(_ wm: WindowManager) -> WindowManager {
+    /// Quit briarWM and start it again, as the `restart` command does. After a crash nobody puts
+    /// the hidden windows back first.
+    func restart(_ wm: WindowManager, crashed: Bool = false) -> WindowManager {
         wm.saveLayoutNow()
+        if !crashed { wm.showAllWindows() }
+        pending = []
+        timers = [:]
         let next = makeManager(wm.config)
         next.takeOver(apps: apps.map(\.pid))
         next.layoutSaveTimer?.invalidate()
@@ -136,7 +151,7 @@ final class FakeMac: @unchecked Sendable {
         monitors.map { m in
             var visible = m.frame
             visible.size.height -= Self.menuBar
-            return ScreenInfo(displayID: m.id, frame: m.frame, visibleFrame: visible)
+            return ScreenInfo(displayID: m.id, frame: m.frame, visibleFrame: visible, uuid: m.uuid)
         }
     }
 
@@ -154,12 +169,17 @@ final class FakeMac: @unchecked Sendable {
     @discardableResult
     func open(_ app: App, _ wm: WindowManager, on monitor: Int = 0, frame: CGRect? = nil,
               front: Bool = true, setup: (Window) -> Void = { _ in }) -> Window {
+        // Opening a window from a fullscreen app leads back to the desktop behind it.
+        if front {
+            showDesktop(monitors[monitor].desktop, on: monitor)
+            pump(wm)
+        }
         let m = monitors[monitor]
         let w = Window(element: AXUIElementCreateApplication(nextPid), id: nextWindow, app: app,
                        frame: frame ?? CGRect(x: m.frame.minX + 200, y: 200, width: 600, height: 400))
         nextPid += 1
         nextWindow += 1
-        w.space = m.current
+        w.space = m.desktop
         setup(w)
         app.windows.append(w)
         if front { bringToFront(w) }
@@ -193,21 +213,27 @@ final class FakeMac: @unchecked Sendable {
     func close(_ w: Window, _ wm: WindowManager) {
         w.closed = true
         w.app.windows.removeAll { $0 === w }
-        if w.app.focused === w { w.app.focused = w.app.windows.last { !$0.minimized } }
+        focusNext(after: w)
         wm.windowDestroyed(w.element, pid: w.app.pid)
         pump(wm)
     }
 
+    private func focusNext(after w: Window) {
+        guard w.app.focused === w else { return }
+        w.app.focused = w.app.windows.last { !$0.minimized }
+        if w.app.focused != nil { pending.append { $0.focusChanged(pid: w.app.pid) } }
+    }
+
     func minimize(_ w: Window, _ wm: WindowManager) {
         w.minimized = true
-        if w.app.focused === w { w.app.focused = w.app.windows.last { !$0.minimized } }
+        focusNext(after: w)
         wm.windowMinimized(w.element, pid: w.app.pid)
         pump(wm)
     }
 
     func unminimize(_ w: Window, _ wm: WindowManager) {
         w.minimized = false
-        w.space = monitors[monitorIndex(of: w)].current     // it opens on the desktop you're on
+        w.space = monitors[monitorIndex(of: w)].desktop     // it opens on the desktop you're on
         bringToFront(w)
         wm.windowDeminimized(w.element, pid: w.app.pid)
         pump(wm)
@@ -231,6 +257,7 @@ final class FakeMac: @unchecked Sendable {
         w.fullscreen = true
         w.space = nextSpace
         w.frame = cocoaToAX(monitors[i].frame)
+        bringToFront(w)
         wm.reconcileSpaces(moveFocus: true)
         pump(wm)
     }
@@ -252,6 +279,13 @@ final class FakeMac: @unchecked Sendable {
         monitors[monitor].current = monitors[monitor].spaces[index].id
         wm.reconcileSpaces(moveFocus: true)
         pump(wm)
+    }
+
+    /// macOS announces a desktop switch when it has happened, also one it made to show a window.
+    func showDesktop(_ space: SpaceID, on monitor: Int) {
+        guard monitors[monitor].current != space else { return }
+        monitors[monitor].current = space
+        pending.append { $0.reconcileSpaces(moveFocus: true) }
     }
 
     /// Unplug a monitor. macOS moves its windows onto the first one left. Announces nothing, so
@@ -286,6 +320,12 @@ final class FakeMac: @unchecked Sendable {
     func isOnScreen(_ w: Window) -> Bool {
         !w.closed && !w.minimized && !w.app.hidden && monitors.contains { $0.current == w.space }
     }
+
+    /// Whether a person could find it: on screen, and not just by its edge.
+    func isSeen(_ w: Window) -> Bool { isOnScreen(w) && !Geometry.isOutOfSight(w.frame, monitors: monitors.map { cocoaToAX($0.frame) }) }
+
+    /// The window that gets what the user types.
+    var keyWindow: Window? { nothingFocused ? nil : frontmost?.focused }
 
     func tilingArea(_ wm: WindowManager, _ monitor: Int = 0) -> CGRect {
         wm.screens.tilingAreaAX(for: wm.screens.screen(for: monitors[monitor].id)!, outerGap: wm.config.gaps.outer)
@@ -322,6 +362,7 @@ final class FakeMac: @unchecked Sendable {
     }
 
     func bringToFront(_ w: Window) {
+        if let i = monitors.firstIndex(where: { $0.spaces.contains { $0.id == w.space } }) { showDesktop(w.space, on: i) }
         nothingFocused = false
         frontmost = w.app
         w.app.focused = w
@@ -329,6 +370,18 @@ final class FakeMac: @unchecked Sendable {
     }
 
     private func cocoaToAX(_ r: CGRect) -> CGRect { Geometry.cocoaToAX(r, primaryHeight: monitors[0].frame.height) }
+
+    /// macOS doesn't let a title bar go below the bottom of the screen the window is (closest) to.
+    private func keepTitleBarOnScreen(_ w: Window) {
+        let frames = monitors.map { cocoaToAX($0.frame) }
+        let beside = frames.min { a, b in
+            func gap(_ m: CGRect) -> CGFloat { max(m.minX - w.frame.maxX, w.frame.minX - m.maxX, m.minY - w.frame.minY, w.frame.minY - m.maxY) }
+            return gap(a) < gap(b)
+        }!
+        w.frame.origin.y = min(w.frame.minY, beside.maxY - Self.titleBar)
+    }
+    private static let titleBar: CGFloat = 28
+    func lowestTitleBar(_ monitor: Int) -> CGFloat { cocoaToAX(monitors[monitor].frame).maxY - Self.titleBar }
 
     private func monitorIndex(of w: Window) -> Int {
         monitors.firstIndex { m in m.spaces.contains { $0.id == w.space } } ?? 0
@@ -388,6 +441,7 @@ extension FakeMac: AXBackend {
         case kAXPositionAttribute:
             frameWrites += 1
             AXValueGetValue(value as! AXValue, .cgPoint, &w.frame.origin)
+            keepTitleBarOnScreen(w)
         case kAXSizeAttribute:
             frameWrites += 1
             var s = CGSize.zero
@@ -433,7 +487,7 @@ final class FakeSpaces: SpacesManager {
     override func moveWindow(_ windowID: CGWindowID, toSpace space: SpaceID) {}     // macOS 14.5+ ignores it
     override func setCurrentSpace(_ space: SpaceID, onDisplayUUID uuid: String) {
         guard let i = mac.monitors.firstIndex(where: { $0.uuid == uuid }) else { return }
-        mac.monitors[i].current = space
+        mac.showDesktop(space, on: i)
     }
     override func raiseAndFocus(_ element: AXUIElement, pid: pid_t) -> Bool {
         guard let w = mac.windows.first(where: { CFEqual($0.element, element) }) else { return false }

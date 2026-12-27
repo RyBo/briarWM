@@ -426,10 +426,13 @@ final class BSPTree {
         forgetMissing()
         focused = nil                // newcomers go last, not beside whatever sorts first
         layoutPreset = state.savedPreset
-        // Insert anything the saved shape didn't place: windows adopted while floating.
-        for id in preexisting + returning where !holds(id) {
+        // Insert anything the saved shape didn't place: windows adopted while floating, even if
+        // they are out of sight again.
+        let strays = absent.filter { !holds($0) }.sorted { $0.rawValue < $1.rawValue }
+        for id in preexisting + returning + strays where !holds(id) {
             insert(id, insertAt: insertAt, autoSplit: autoSplit, ratio: ratio)
         }
+        strays.forEach { sendAway($0) }
         // Restore focus last — each `insert` above moves `focused` onto the inserted leaf.
         focused = state.savedFocused.flatMap { contains($0) ? $0 : nil } ?? windowIDs.first
     }

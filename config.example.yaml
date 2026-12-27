@@ -6,6 +6,14 @@
 # follows. Note: bound Alt combos won't type special characters.
 modifier: alt
 
+# What `workspace N` below switches between.
+#   own    briarWM's own workspaces, numbered across all monitors like i3's. Keep one macOS
+#          desktop per monitor. Hidden windows wait at the screen edge, as a strip 1px wide.
+#   macos  the desktops of Mission Control. Each keeps its own layout, but switching with
+#          `workspace N` can be glitchy, and `move workspace N` only beeps on macOS 14.5 and later.
+# Changing this restarts briarWM.
+workspaces: own
+
 gaps:
   inner: 10           # between windows
   outer: 6            # screen margin
@@ -26,9 +34,9 @@ focus_indicator:
   glow: 5.0             # soft same-color feather in points (0 = a crisp hard line)
 
 # Transient bezel that flashes a mode change (float, zoom, split, workspace float, binding
-# mode) at the lower center of the focused window's display, then fades out — like the
-# macOS volume bezel. `enabled` gates the bezel only; the menu-bar suffix always shows
-# sticky states (⛶ zoomed, ~ floating, ≈ desktop floating).
+# mode) or the number of an empty workspace at the lower center of the focused window's
+# display, then fades out — like the macOS volume bezel. `enabled` gates the bezel only; the
+# menu-bar suffix always shows sticky states (⛶ zoomed, ~ floating, ≈ workspace floating).
 # hud:
 #   enabled: true
 #   fade_in: 0.12         # bezel rise time, seconds
@@ -42,11 +50,12 @@ layout:
   insert_at: after          # where a new window lands relative to the focused one
   auto_split: longer_edge   # longer_edge | horizontal | vertical
   focus_wraps_monitors: true
-  move_follows_focus: false   # `move workspace N`: follow the window to that desktop?
-  new_window_follows_focus: true # a new window opens on the focused desktop (i3-style), even
+  move_follows_focus: false   # `move workspace N`: follow the window to that workspace?
+  new_window_follows_focus: true # a new window opens on the focused workspace (i3-style), even
                               # if macOS placed it on another display; false = tile it where
                               # it appeared
-  space_poll_interval: 1.5    # seconds; backstop sweep for drag-to-desktop. 0 disables.
+  space_poll_interval: 1.5    # seconds between checks for changes macOS didn't announce.
+                              # 0 disables.
                               # (takes effect on restart, not hot reload)
   manage_tabbed_windows: true # treat native macOS tabs (e.g. Ghostty) as one tile that
                               # follows the visible tab; false = one tile per tab window
@@ -84,7 +93,7 @@ keybindings:
   "mod+ctrl+v": "preselect vertical"
   "mod+e": "toggle split"
 
-  # snap the whole desktop to the next preset layout (tmux Ctrl-b Space style);
+  # snap the whole workspace to the next preset layout (tmux Ctrl-b Space style);
   # order & main-pane width come from layout.preset_cycle / layout.main_ratio above
   "mod+t": "cycle layout"
   # or jump straight to one preset:
@@ -103,12 +112,13 @@ keybindings:
   # window / layout
   "mod+f": "fullscreen"
   "mod+shift+space": "toggle float"
-  "mod+ctrl+space": "toggle workspace float"   # float the whole desktop; again = snap back
+  "mod+ctrl+space": "toggle workspace float"   # float the whole workspace; again = snap back
   "mod+space": "focus mode toggle"
   "mod+shift+q": "close"
 
-  # desktops (macOS Spaces): switch to N, or send the focused window to N.
-  # N is 1-based, left → right, among the user desktops of the focused display.
+  # workspaces: switch to N, or send the focused window to N. A new number opens on the
+  # monitor you're on and stays there. An empty one goes away when you leave it.
+  # With `workspaces: macos`, N counts the desktops of the focused monitor, left to right.
   "mod+1": "workspace 1"
   "mod+2": "workspace 2"
   "mod+3": "workspace 3"
@@ -119,7 +129,10 @@ keybindings:
   "mod+shift+3": "move workspace 3"
   "mod+shift+4": "move workspace 4"
   "mod+shift+5": "move workspace 5"
-  # relative switching, and i3's back_and_forth (bounce to the previous desktop):
+  # move the whole workspace to the next monitor (only with `workspaces: own`):
+  # "mod+ctrl+shift+left": "move workspace to monitor left"
+  # "mod+ctrl+shift+right": "move workspace to monitor right"
+  # relative switching, and i3's back_and_forth (bounce to the previous workspace):
   # "mod+rightbracket": "workspace next"
   # "mod+leftbracket": "workspace prev"
   # "mod+tab": "workspace back_and_forth"

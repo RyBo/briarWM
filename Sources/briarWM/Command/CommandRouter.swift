@@ -25,6 +25,7 @@ final class CommandRouter {
         case .workspacePrev:          manager.switchToDesktopRelative(-1)
         case .workspaceBack:          manager.switchToDesktopBack()
         case .moveToWorkspace(let n): manager.moveFocusedToDesktop(n)
+        case .moveWorkspace(let d):   manager.moveWorkspaceToMonitor(d)
         case .gapsAdjust(let side, let delta): manager.adjustGaps(side, by: delta)
         case .gapsReset:              manager.resetGaps()
         case .exec(let s):        manager.runExec(s)

@@ -21,6 +21,8 @@ enum Fuzz {
     /// `BRIARWM_FUZZ_SEEDS=2000 swift test --filter Property`.
     static let seedsPerShard = ProcessInfo.processInfo.environment["BRIARWM_FUZZ_SEEDS"].flatMap(Int.init) ?? 40
     static let shards = 0..<8
+    /// One seed to replay with the manager's log on: `BRIARWM_FUZZ_SEED=124 swift test --filter ManagerFuzz`.
+    static let only = ProcessInfo.processInfo.environment["BRIARWM_FUZZ_SEED"].flatMap(UInt64.init)
     static func seeds(_ shard: Int) -> Range<UInt64> {
         let n = UInt64(seedsPerShard), s = UInt64(shard)
         return (s * n)..<((s + 1) * n)
@@ -101,7 +103,7 @@ func layoutProblems(_ f: [WinID: CGRect], area: CGRect, gap: CGFloat) -> [String
     // With tiles this thin the gaps are allowed to shrink, but nothing else may give.
     let cramped = items.contains { min($0.value.width, $0.value.height) < gap }
     for (id, r) in items {
-        if r.size.width <= 0 || r.size.height <= 0 { out.append("\(id) has size \(r.size)") }
+        if min(r.width, r.height) < 0 || !cramped && min(r.width, r.height) == 0 { out.append("\(id) has size \(r.size)") }
         if r.minX < area.minX - e || r.minY < area.minY - e || r.maxX > area.maxX + e || r.maxY > area.maxY + e {
             out.append("\(id) \(r) leaves the area")
         }

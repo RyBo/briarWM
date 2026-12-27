@@ -60,7 +60,8 @@ extension WindowManager {
         let byMode = Set(allTrees.flatMap { $0.workspaceFloat?.floated ?? [] })
         let floats = registry.floating.subtracting(byMode).compactMap(winToCG) + Array(savedFloats)
         guard !snapshots.isEmpty || !floats.isEmpty else { return }
-        LayoutStore.save(LayoutSnapshot(savedAt: Date(), bootTime: bootTime, trees: snapshots, floating: floats.sorted()))
+        LayoutStore.save(LayoutSnapshot(savedAt: Date(), bootTime: bootTime, trees: snapshots, floating: floats.sorted(),
+                                        workspaces: ownWorkspaces ? workspaceSnapshot() : nil))
     }
 
     // MARK: - Restore
@@ -78,7 +79,11 @@ extension WindowManager {
             Log.logger.debug("layout snapshot from a different boot — ignoring")
             return
         }
-        for ts in snap.trees where ts.root != nil { pendingRestore[ts.space] = ts }
+        // Shapes saved with the other `workspaces` setting are about desktops that don't exist here.
+        for ts in snap.trees where ts.root != nil && (Self.workspaceNumber(ts.space) != nil) == ownWorkspaces {
+            pendingRestore[ts.space] = ts
+        }
+        if ownWorkspaces, let saved = snap.workspaces { restoreWorkspaces(saved) }
         pendingRestoreExpiry = now().addingTimeInterval(600)
         savedFloats = Set(snap.floating ?? [])
     }
@@ -91,6 +96,8 @@ extension WindowManager {
     func restoreLayout() {
         var dirty: Set<SpaceID> = []
         applyPendingRestores(dirty: &dirty)   // start() retiles everything right after
+        // Every window that can be reached has been. Any others go home by `ws.savedHome`.
+        if ownWorkspaces { pendingRestore.removeAll() }
         if !pendingRestore.isEmpty {
             Log.logger.info("layout restore: \(pendingRestore.count) desktop(s) deferred until their windows surface")
         }
@@ -138,7 +145,7 @@ extension WindowManager {
                          autoSplit: autoSplit, ratio: config.layout.defaultRatio)
             }
             // Restore focus last — `insert` above moves `focused` onto each leftover.
-            t.focused = ts.focused.flatMap(resolve) ?? t.root?.leftmostLeaf().windowID
+            t.focused = ts.focused.flatMap(resolve).flatMap { t.contains($0) ? $0 : nil } ?? t.windowIDs.first
             dirty.insert(space)
 
             if visible.contains(space) {

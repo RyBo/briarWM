@@ -255,7 +255,10 @@ import Testing
             let homes = right.map(\.space)
             let monitor = mac.unplug(1)
             mac.announceDisplayChange(wm)
-            expectTiled(mac, wm, [left])
+            // Our own workspace moves along to the monitor that is left. A macOS desktop is
+            // gone, so its windows wait where macOS put them.
+            expectTiled(mac, wm, wm.ownWorkspaces ? right : [left])
+            #expect(mac.isSeen(left) != wm.ownWorkspaces)
             mac.plug(monitor)
             for (w, home) in zip(right, homes) { w.space = home }   // macOS puts them back
             mac.announceDisplayChange(wm)
@@ -316,7 +319,7 @@ import Testing
             }
             #expect(mac.frameWrites == writes)
             mac.advance(1, wm)
-            expectTiled(mac, wm, left)
+            expectTiled(mac, wm, wm.ownWorkspaces ? [right] : left)
             #expect(right.frame.minX < 1600)
         }
     }

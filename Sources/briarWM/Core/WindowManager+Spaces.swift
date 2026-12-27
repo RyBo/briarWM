@@ -33,10 +33,10 @@ extension WindowManager {
             return
         }
         lastPollSnapshot = snapshot
-        // The snapshot's keys ARE the on-screen set — seed the pass with them so
+        // The snapshot IS the on-screen set — seed the pass with it so
         // `reconcileSpaces` doesn't repeat the CG call. nil snapshot → let it capture.
         let ownsOnscreen = passOnscreen == nil
-        if ownsOnscreen { passOnscreen = snapshot.map { Set($0.windows.keys) } }
+        if ownsOnscreen { passOnscreen = snapshot?.windows }
         defer { if ownsOnscreen { passOnscreen = nil } }
         reconcileSpaces()
     }
@@ -59,9 +59,12 @@ extension WindowManager {
         // One on-screen capture for the whole per-app loop + dedup — unless a caller
         // (the poll's snapshot seed) already holds one.
         let ownsOnscreen = passOnscreen == nil
-        if ownsOnscreen { passOnscreen = spaces.onscreenWindows().map { Set($0.windows.keys) } }
+        if ownsOnscreen { passOnscreen = spaces.onscreenWindows()?.windows }
         defer { if ownsOnscreen { passOnscreen = nil } }
         var dirty: Set<SpaceID> = []
+        // First, so that a window on another macOS desktop isn't taken for a tab of one here.
+        let looked = ownWorkspaces && gate.allowsDestructive
+        if looked { sendAwayUnseen(dirty: &dirty) }
 
         // (2) Tab-aware discover/adopt/rebind/skip for every app: picks up windows whose
         // Space was hidden at startup, and keeps native tab groups to a single tile that
@@ -75,6 +78,17 @@ extension WindowManager {
         // rescues a dead front tab instead of being reaped + re-adopted. Needs only AX (not
         // Spaces), so it runs in pseudo-Space mode too.
         dirty.formUnion(reapDeadWindows())
+
+        if ownWorkspaces {
+            if !looked, gate.allowsDestructive { sendAwayUnseen(dirty: &dirty) }
+            retileDirtyAndVisible(dirty)
+            syncVisibility()
+            dropEmptyWorkspaces()
+            repairFocusCache(moveFocus: moveFocus)
+            checkKeyboard()
+            notifyFocusOverlay(pulse: false)
+            return
+        }
 
         guard spaces.isAvailable else {                // pseudo-Space mode: just apply adoptions
             retileDirtyAndVisible(dirty)
@@ -121,8 +135,10 @@ extension WindowManager {
         guard readyToReconcile(), apps[pid] != nil else { return }
         refreshActiveSpaces()
         var dirty: Set<SpaceID> = []
+        if ownWorkspaces, gate.allowsDestructive { sendAwayUnseen(only: pid, dirty: &dirty) }
         reconcileApp(pid: pid, dirty: &dirty)
         bringBackReturned(only: pid, dirty: &dirty)
+        if ownWorkspaces { return retile(dirty: dirty) }
         if spaces.isAvailable, gate.allowsDestructive {
             rehomeDriftedWindows(spaces.displayLayout(), only: pid, dirty: &dirty)
         }
@@ -164,7 +180,7 @@ extension WindowManager {
                     guard stickyOnce.contains(id) else { stickyOnce.insert(id); continue }
                     Log.logger.info("float sticky window \(id) (spans \(ids.count) spaces twice running)")
                     detach(id, from: tree)
-                    registry.setFloating(id, true)
+                    setFloating(id, true)
                     dirty.insert(tree.space)
                     continue
                 }
@@ -214,19 +230,31 @@ extension WindowManager {
     func refreshActiveSpaces() {
         if spaces.isAvailable {
             for ds in spaces.displayLayout() {
+                if ds.currentIsUserSpace { ws.desktops[ds.displayUUID] = ds.currentSpace }
                 guard let d = ds.displayID else { continue }
                 if ds.currentIsFullscreen { fullscreenDisplays.insert(d) } else { fullscreenDisplays.remove(d) }
-                guard ds.currentIsUserSpace else { continue }
+                guard ds.currentIsUserSpace, !ownWorkspaces else { continue }
                 if let old = activeSpace[d], old != ds.currentSpace { lastSpace[d] = old }
                 activeSpace[d] = ds.currentSpace
             }
         }
+        if ownWorkspaces { arrangeWorkspaces() }
         for d in screens.displayIDs where activeSpace[d] == nil { activeSpace[d] = pseudoSpace(d) }
     }
 
     /// Resolve the desktop a window currently lives on. `sticky` ⇒ it spans multiple
     /// Spaces (treat as floating). Falls back to the display's pseudo-Space.
+    ///
+    /// With briarWM's own workspaces that is the one it already belongs to, else the one it
+    /// belonged to before a restart, else the one showing on `display`.
     func resolveSpace(_ window: AXWindow, display: DisplayID) -> (space: SpaceID, sticky: Bool) {
+        if ownWorkspaces {
+            let wid = spaces.isAvailable ? spaces.cgWindowID(for: window.element) : nil
+            let onAll = wid.map { spaces.spaceIDs(for: $0).count > 1 } ?? false
+            let home = registry.id(for: window.element).flatMap(homeWorkspace(of:))
+                ?? wid.flatMap { ws.savedHome.removeValue(forKey: $0) }
+            return (home ?? activeSpace[display] ?? pseudoSpace(display), onAll)
+        }
         guard spaces.isAvailable, let wid = spaces.cgWindowID(for: window.element) else {
             return (pseudoSpace(display), false)
         }
@@ -264,16 +292,19 @@ extension WindowManager {
     /// Put back windows that are out of native fullscreen, and any whose un-minimize or unhide
     /// notification went missing.
     private func bringBackReturned(only pid: pid_t? = nil, dirty: inout Set<SpaceID>) {
-        for (id, reason) in registry.away {
+        for id in registry.away.keys {
             guard let window = registry.window(for: id), pid == nil || window.pid == pid, window.exists else { continue }
-            let stillAway: Bool
-            switch reason {
-            case .minimized:  stillAway = window.isMinimized
-            case .hiddenApp:  stillAway = apps[window.pid]?.isHidden ?? false
-            case .fullscreen: stillAway = window.isFullscreen || isOnFullscreenSpace(id)
-            }
-            if !stillAway { bringBack(id, focus: false, dirty: &dirty) }
+            bringBack(id, focus: false, dirty: &dirty)      // stays away if there still is a reason
         }
+    }
+
+    /// Why a managed window can't be seen, asking macOS. nil if it can.
+    func reasonAway(_ id: WinID) -> AwayReason? {
+        guard let window = registry.window(for: id) else { return nil }
+        if window.isMinimized { return .minimized }
+        if apps[window.pid]?.isHidden ?? false { return .hiddenApp }
+        if window.isFullscreen || isOnFullscreenSpace(id) { return .fullscreen }
+        return ownWorkspaces && spaces.isAvailable ? whereabouts(of: id, in: spaces.displayLayout()) : nil
     }
 
     /// The window can stop calling itself fullscreen before its desktop is gone.
@@ -306,9 +337,9 @@ extension WindowManager {
         let all = registry.allIDs
         // A window macOS is showing is alive, and that list costs one call instead of one per
         // window. Only the ones out of sight need asking.
-        let shown = passOnscreen ?? []
+        let shown = passOnscreen ?? [:]
         let dead = all.filter { id in
-            if let wid = serverID(of: id), shown.contains(wid) { return false }
+            if let wid = serverID(of: id), shown[wid] != nil { return false }
             return registry.window(for: id).map(isDead) ?? false
         }
         let scanned = all.count
@@ -354,6 +385,7 @@ extension WindowManager {
     /// Park trees whose display vanished instead of destroying their layout. They leave `trees`
     /// (so they never retile) and wait in `parkedTrees` for the monitor to return.
     func parkLostDisplays() {
+        guard !ownWorkspaces else { return }   // its workspaces move to another monitor instead
         let valid = Set(screens.displayIDs)
         guard !valid.isEmpty else { return }   // every display gone (system sleeping): keep trees intact
         fullscreenDisplays.formIntersection(valid)

@@ -17,6 +17,7 @@ import Testing
         #expect(HudEvent.focusMode(floating: true).title == "Focus: Floating")
         #expect(HudEvent.focusMode(floating: false).title == "Focus: Tiled")
         #expect(HudEvent.bindingMode("resize").title == "Resize mode")
+        #expect(HudEvent.emptyWorkspace(4).title == "Workspace 4")
     }
 
     @Test func symbolsCoverBothArms() {

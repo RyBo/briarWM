@@ -16,11 +16,12 @@ enum Action: Equatable {
     case toggleWorkspaceFloat  // float every window on the current desktop; again snaps back
     case focusModeToggle
     case close
-    case workspace(Int)        // switch to desktop N (1-based, per the focused display)
-    case workspaceNext         // switch to the next user desktop (wraps)
-    case workspacePrev         // switch to the previous user desktop (wraps)
-    case workspaceBack         // i3 back_and_forth: the previously-visible desktop
-    case moveToWorkspace(Int)  // send the focused window to desktop N (1-based)
+    case workspace(Int)        // switch to workspace N (from 1)
+    case workspaceNext         // the next one on this monitor (wraps)
+    case workspacePrev         // the previous one on this monitor (wraps)
+    case workspaceBack         // i3 back_and_forth: the one before the last switch
+    case moveToWorkspace(Int)  // send the focused window to workspace N
+    case moveWorkspace(Direction)  // move the whole workspace to the next monitor that way
     case gapsAdjust(GapsSide, CGFloat)  // runtime gaps tweak, e.g. "gaps inner +5"
     case gapsReset             // restore the config file's gaps
     case exec(String)        // an `exec` key (e.g. "terminal") or a raw command
@@ -56,8 +57,12 @@ extension Action {
         case "move":
             if let d = lc.first.flatMap(Direction.init(token:)) { return .move(d) }
             // i3 dialect: "move workspace N", "move to workspace N", "move container to workspace N".
-            if lc.contains("workspace") || lc.contains("desktop"),
-               let n = lc.compactMap({ Int($0) }).first { return .moveToWorkspace(n) }
+            guard lc.contains("workspace") || lc.contains("desktop") else { return nil }
+            if let n = lc.compactMap({ Int($0) }).first { return n > 0 ? .moveToWorkspace(n) : nil }
+            // "move workspace to monitor left" (i3 says "output").
+            if lc.contains("monitor") || lc.contains("output") {
+                return lc.compactMap(Direction.init(token:)).first.map { .moveWorkspace($0) }
+            }
             return nil
 
         case "workspace", "desktop":
@@ -66,7 +71,7 @@ extension Action {
             case "prev", "previous": return .workspacePrev
             case "back_and_forth", "back": return .workspaceBack
             default:
-                guard let n = lc.compactMap({ Int($0) }).first else { return nil }
+                guard let n = lc.compactMap({ Int($0) }).first, n > 0 else { return nil }
                 return .workspace(n)
             }
 

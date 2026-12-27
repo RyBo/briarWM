@@ -203,4 +203,17 @@ import Testing
         #expect(issues.count == 1)
         #expect(issues[0].contains("no match criteria"))
     }
+
+    @Test func workspacesTakesOneOfTwoWords() {
+        for (token, mode) in [("own", WorkspaceMode.own), ("macos", .macos), ("macOS", .macos)] {
+            var c = Config()
+            c.workspaces = token
+            #expect(ConfigValidator.issues(in: c).isEmpty)
+            #expect(WorkspaceMode(token: token) == mode)
+        }
+        var c = Config()
+        c.workspaces = "spaces"
+        #expect(ConfigValidator.issues(in: c).contains { $0.contains("workspaces: \"spaces\"") })
+        #expect(WorkspaceMode(token: "spaces") == .own)
+    }
 }

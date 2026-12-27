@@ -106,4 +106,17 @@ import Testing
         #expect(Action.parse("gaps inner") == nil)
         #expect(Action.parse("gaps inner much") == nil)
     }
+
+    @Test func workspacesCountFromOne() {
+        #expect(Action.parse("workspace 0") == nil)
+        #expect(Action.parse("workspace -1") == nil)
+        #expect(Action.parse("move workspace 0") == nil)
+    }
+
+    @Test func moveWorkspaceToMonitor() {
+        #expect(Action.parse("move workspace to monitor left") == .moveWorkspace(.left))
+        #expect(Action.parse("move workspace to output right") == .moveWorkspace(.right))
+        #expect(Action.parse("move workspace to monitor") == nil)
+        #expect(Action.parse("move monitor left") == nil)
+    }
 }

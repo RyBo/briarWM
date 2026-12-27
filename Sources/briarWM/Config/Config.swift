@@ -5,6 +5,8 @@ import Foundation
 /// a missing/partial config is always valid (Decodable with `decodeIfPresent`).
 struct Config: Decodable, Equatable {
     var modifier: String
+    /// `WorkspaceMode` token. Kept as text so a typo is reported instead of failing the file.
+    var workspaces: String
     var gaps: Gaps
     var layout: LayoutOptions
     var exec: [String: String]
@@ -17,6 +19,7 @@ struct Config: Decodable, Equatable {
 
     init() {
         modifier = "alt"
+        workspaces = WorkspaceMode.own.rawValue
         gaps = Gaps()
         layout = LayoutOptions()
         exec = [:]
@@ -29,7 +32,7 @@ struct Config: Decodable, Equatable {
     }
 
     enum CodingKeys: String, CodingKey, CaseIterable {
-        case modifier, gaps, layout, exec, keybindings, modes, floating, rules, hud
+        case modifier, workspaces, gaps, layout, exec, keybindings, modes, floating, rules, hud
         case focusIndicator = "focus_indicator"
     }
 
@@ -40,6 +43,7 @@ struct Config: Decodable, Equatable {
         let d = Self()
         let c = try decoder.container(keyedBy: CodingKeys.self)
         modifier = try c.decodeIfPresent(String.self, forKey: .modifier) ?? d.modifier
+        workspaces = try c.decodeIfPresent(String.self, forKey: .workspaces) ?? d.workspaces
         gaps = try c.decodeIfPresent(Gaps.self, forKey: .gaps) ?? d.gaps
         layout = try c.decodeIfPresent(LayoutOptions.self, forKey: .layout) ?? d.layout
         exec = try c.decodeIfPresent([String: String].self, forKey: .exec) ?? d.exec
@@ -50,6 +54,15 @@ struct Config: Decodable, Equatable {
         focusIndicator = try c.decodeIfPresent(FocusIndicator.self, forKey: .focusIndicator) ?? d.focusIndicator
         hud = try c.decodeIfPresent(Hud.self, forKey: .hud) ?? d.hud
     }
+}
+
+/// What `workspace N` switches between.
+enum WorkspaceMode: String {
+    case own        // briarWM's workspaces: numbered across all monitors, windows can be sent there
+    case macos      // the desktops of Mission Control
+
+    /// An unknown token means the default, which `ConfigValidator` points out.
+    init(token: String) { self = Self(rawValue: token.lowercased()) ?? .own }
 }
 
 /// An sRGB color parsed from a `#RGB` / `#RRGGBB` / `#RRGGBBAA` hex string. PURE (no

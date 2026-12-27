@@ -126,9 +126,11 @@ import Testing
                     returning.shuffle(using: &rng)
                     log.append("exitWorkspaceFloat \(returning) away \(nowGone) \(at)")
                     let preexisting = order
-                    all = alive; gone = nowGone
+                    // Opened during the mode and out of sight now: still part of the desktop.
+                    let strays = gone.sorted { $0.rawValue < $1.rawValue }
+                    all = alive; gone = nowGone.union(strays)
                     var cursor = order.last      // the first newcomer goes beside the last window
-                    for id in preexisting + returning.filter({ !saved!.contains($0) }) {
+                    for id in preexisting + returning.filter({ !saved!.contains($0) }) + strays {
                         let i = cursor.flatMap { all.firstIndex(of: $0) }
                         all.insert(id, at: at == .after ? i.map { $0 + 1 } ?? all.count : i ?? 0)
                         cursor = id
